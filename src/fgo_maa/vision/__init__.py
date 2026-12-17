@@ -14,6 +14,17 @@ from .stage_diff import (
     binarize_wave_region,
     binary_similarity,
 )
+from .support_scanner import (
+    SupportLayout720p,
+    SupportRowAnchor,
+    SupportScreenScanner,
+    TemplateWithMask,
+    crop_friend_lock,
+    detect_scrollbar_state,
+    find_row_anchors,
+    load_template_with_mask,
+    match_template_score,
+)
 
 __all__ = [
     "CARD_CENTERS_X_720P",
@@ -26,4 +37,13 @@ __all__ = [
     "binarize_wave_region",
     "binary_similarity",
     "classify_card_color_hsv",
+    "SupportLayout720p",
+    "SupportRowAnchor",
+    "SupportScreenScanner",
+    "TemplateWithMask",
+    "crop_friend_lock",
+    "detect_scrollbar_state",
+    "find_row_anchors",
+    "load_template_with_mask",
+    "match_template_score",
 ]

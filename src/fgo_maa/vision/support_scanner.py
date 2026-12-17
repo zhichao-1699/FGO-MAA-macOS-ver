@@ -1,0 +1,364 @@
+"""Template-based support list analysis, independent of controllers."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from fgo_maa.domain.support_policy import (
+    ScrollbarState,
+    SupportRowCandidate,
+    SupportScreenSnapshot,
+)
+
+
+class SupportLayout720p:
+    CONFIRM_SEARCH_ROI = (1070, 160, 140, 540)
+    ROW_X = 48
+    ROW_WIDTH = 1145
+    ROW_TOP_OFFSET = -17
+    ROW_HEIGHT = 185
+    CLICK_X = 510
+    CLICK_DY = 75
+    SERVANT_BOX_X = 50
+    SERVANT_BOX_W = 162
+    SERVANT_DY_START = -8
+    SERVANT_DY_END = 115
+    CE_BOX_X = 50
+    CE_BOX_W = 162
+    CE_DY_START = 110
+    CE_DY_END = 168
+    MLB_STAR_X = 174
+    MLB_STAR_W = 40
+    MLB_DY_START = 130
+    MLB_DY_END = 168
+    FRIEND_ICON_X = 1110
+    FRIEND_ICON_W = 72
+    FRIEND_DY_START = 96
+    FRIEND_DY_END = 158
+    SKILL_TEN_XS = (826, 871, 916)
+    SKILL_TEN_W = 35
+    SKILL_TEN_DY_START = 128
+    SKILL_TEN_DY_END = 158
+    SCROLLBAR_X = 1236
+    SCROLLBAR_W = 38
+    SCROLLBAR_TOP_Y = 172
+    SCROLLBAR_TOP_H = 72
+    SCROLLBAR_BOTTOM_Y = 636
+    SCROLLBAR_BOTTOM_H = 76
+    DEFAULT_FRIEND_LOCK_CROP_LEFT = 8
+
+
+@dataclass(frozen=True)
+class TemplateWithMask:
+    image: np.ndarray
+    mask: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class SupportRowAnchor:
+    x: int
+    y: int
+    score: float
+
+
+def load_template_with_mask(path: Path | None) -> TemplateWithMask | None:
+    if path is None or not path.exists():
+        return None
+    raw = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if raw is None:
+        return None
+    if raw.ndim == 2:
+        return TemplateWithMask(cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR))
+    if raw.shape[2] == 4:
+        alpha = raw[:, :, 3]
+        opaque = alpha > 127
+        mask = opaque.astype(np.uint8) * 255 if opaque.any() and not opaque.all() else None
+        return TemplateWithMask(raw[:, :, :3].copy(), mask)
+    return TemplateWithMask(raw.copy())
+
+
+def crop_friend_lock(
+    template_bgr: np.ndarray,
+    crop_left: int = SupportLayout720p.DEFAULT_FRIEND_LOCK_CROP_LEFT,
+) -> np.ndarray:
+    if crop_left < 0:
+        raise ValueError("crop_left must be nonnegative")
+    if crop_left == 0 or template_bgr.shape[1] <= crop_left + 8:
+        return template_bgr.copy()
+    return template_bgr[:, crop_left:].copy()
+
+
+def _match(region: np.ndarray, template: TemplateWithMask | np.ndarray | None) -> np.ndarray:
+    if template is None:
+        return np.empty((0, 0))
+    image = template.image if isinstance(template, TemplateWithMask) else template
+    if (
+        not region.size
+        or not image.size
+        or region.shape[0] < image.shape[0]
+        or region.shape[1] < image.shape[1]
+    ):
+        return np.empty((0, 0))
+    mask = template.mask if isinstance(template, TemplateWithMask) else None
+    if mask is not None:
+        return cv2.matchTemplate(region, image, cv2.TM_CCOEFF_NORMED, mask=mask)
+    return cv2.matchTemplate(region, image, cv2.TM_CCOEFF_NORMED)
+
+
+def match_template_score(
+    region_bgr: np.ndarray, template: TemplateWithMask | np.ndarray | None
+) -> float:
+    result = _match(region_bgr, template)
+    finite = result[np.isfinite(result)]
+    return float(np.clip(finite.max(), 0.0, 1.0)) if finite.size else 0.0
+
+
+def _validate_frame(frame: np.ndarray) -> None:
+    if frame.ndim != 3 or frame.shape[2] != 3 or not frame.size:
+        raise ValueError("frame must be a nonempty three-channel image")
+
+
+def _box(frame: np.ndarray, x: int, y: int, w: int, h: int) -> tuple[int, int, int, int]:
+    height, width = frame.shape[:2]
+    left, top = min(width, max(0, x)), min(height, max(0, y))
+    right, bottom = min(width, max(0, x + w)), min(height, max(0, y + h))
+    return left, top, max(0, right - left), max(0, bottom - top)
+
+
+def _crop(frame: np.ndarray, x: int, y: int, w: int, h: int) -> np.ndarray:
+    x, y, w, h = _box(frame, x, y, w, h)
+    return frame[y : y + h, x : x + w]
+
+
+def find_row_anchors(
+    frame_bgr: np.ndarray,
+    confirm_template: TemplateWithMask | np.ndarray,
+    *,
+    search_roi: tuple[int, int, int, int] = SupportLayout720p.CONFIRM_SEARCH_ROI,
+    threshold: float = 0.80,
+    min_y_gap: int = 120,
+) -> tuple[SupportRowAnchor, ...]:
+    _validate_frame(frame_bgr)
+    if min_y_gap <= 0:
+        raise ValueError("min_y_gap must be positive")
+    x, y, w, h = _box(frame_bgr, *search_roi)
+    scores = _match(_crop(frame_bgr, x, y, w, h), confirm_template).copy()
+    scores[~np.isfinite(scores)] = -np.inf
+    anchors = []
+    while scores.size:
+        peak_y, peak_x = np.unravel_index(np.argmax(scores), scores.shape)
+        score = float(scores[peak_y, peak_x])
+        if not np.isfinite(score) or score < threshold:
+            break
+        anchors.append(SupportRowAnchor(x + int(peak_x), y + int(peak_y), score))
+        scores[max(0, peak_y - min_y_gap + 1) : peak_y + min_y_gap, :] = -np.inf
+    return tuple(sorted(anchors, key=lambda anchor: anchor.y))
+
+
+def detect_scrollbar_state(
+    frame_bgr: np.ndarray,
+    *,
+    top_template: TemplateWithMask | None = None,
+    top_threshold: float = 0.80,
+) -> ScrollbarState:
+    _validate_frame(frame_bgr)
+    layout = SupportLayout720p
+    if (
+        top_template is not None
+        and match_template_score(
+            _crop(
+                frame_bgr,
+                layout.SCROLLBAR_X,
+                layout.SCROLLBAR_TOP_Y,
+                layout.SCROLLBAR_W,
+                layout.SCROLLBAR_TOP_H,
+            ),
+            top_template,
+        )
+        >= top_threshold
+    ):
+        return ScrollbarState.TOP
+    track = _crop(frame_bgr, 1242, 172, 26, 540)
+    if not track.size:
+        return ScrollbarState.ABSENT
+    hsv = cv2.cvtColor(track, cv2.COLOR_BGR2HSV)
+    white = (hsv[:, :, 2] > 205) & (hsv[:, :, 1] < 60)
+    top = np.count_nonzero(white[:73])
+    bottom = np.count_nonzero(white[464:])
+    if np.count_nonzero(white) < 150:
+        return ScrollbarState.ABSENT
+    if top >= 150 and top >= bottom:
+        return ScrollbarState.TOP
+    if bottom >= 150:
+        return ScrollbarState.BOTTOM
+    return ScrollbarState.MOVED
+
+
+class SupportScreenScanner:
+    def __init__(
+        self,
+        *,
+        confirm_template: TemplateWithMask | None = None,
+        friend_template: TemplateWithMask | None = None,
+        mlb_template: TemplateWithMask | None = None,
+        skill_ten_template: TemplateWithMask | None = None,
+        scrollbar_top_template: TemplateWithMask | None = None,
+        confirm_threshold: float = 0.80,
+        servant_threshold: float = 0.78,
+        ce_threshold: float = 0.78,
+        mlb_threshold: float = 0.75,
+        friend_threshold: float = 0.80,
+        skill_ten_threshold: float = 0.75,
+        friend_lock_crop_left: int = SupportLayout720p.DEFAULT_FRIEND_LOCK_CROP_LEFT,
+    ) -> None:
+        if friend_lock_crop_left < 0:
+            raise ValueError("friend_lock_crop_left must be nonnegative")
+        self.confirm_template = confirm_template
+        self.friend_template = friend_template
+        self.mlb_template = mlb_template
+        self.skill_ten_template = skill_ten_template
+        self.scrollbar_top_template = scrollbar_top_template
+        self.confirm_threshold = confirm_threshold
+        self.servant_threshold = servant_threshold
+        self.ce_threshold = ce_threshold
+        self.mlb_threshold = mlb_threshold
+        self.friend_threshold = friend_threshold
+        self.skill_ten_threshold = skill_ten_threshold
+        self.friend_lock_crop_left = friend_lock_crop_left
+
+    @classmethod
+    def from_support_dir(cls, support_dir: Path | None, **kwargs) -> "SupportScreenScanner":
+        filenames = {
+            "confirm_template": "confirm_setup.png",
+            "friend_template": "friend_icon.png",
+            "mlb_template": "limit_broken.png",
+            "skill_ten_template": "skill_ten.png",
+            "scrollbar_top_template": "scrollbar_top.png",
+        }
+        templates = {
+            key: load_template_with_mask(support_dir / name if support_dir else None)
+            for key, name in filenames.items()
+        }
+        templates.update(kwargs)
+        return cls(**templates)
+
+    def _best_match(self, region, templates, threshold, *, crop_left=0):
+        best_name, best_score = None, 0.0
+        for name, template in (templates or {}).items():
+            if crop_left:
+                if isinstance(template, TemplateWithMask):
+                    template = TemplateWithMask(
+                        crop_friend_lock(template.image, crop_left),
+                        crop_friend_lock(template.mask, crop_left)
+                        if template.mask is not None
+                        else None,
+                    )
+                else:
+                    template = crop_friend_lock(template, crop_left)
+            score = match_template_score(region, template)
+            if score >= threshold and (best_name is None or score > best_score):
+                best_name, best_score = name, score
+        return best_name, best_score
+
+    def scan(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        servant_templates: Mapping[str, TemplateWithMask | np.ndarray] | None = None,
+        ce_templates: Mapping[str, TemplateWithMask | np.ndarray] | None = None,
+        no_supports_found: bool = False,
+    ) -> SupportScreenSnapshot:
+        _validate_frame(frame_bgr)
+        if frame_bgr.shape[0] < 700 or frame_bgr.shape[1] < 1260:
+            raise ValueError("support frame must be at least 1260 pixels wide and 700 high")
+        scrollbar = detect_scrollbar_state(frame_bgr, top_template=self.scrollbar_top_template)
+        anchors = (
+            ()
+            if self.confirm_template is None
+            else find_row_anchors(
+                frame_bgr, self.confirm_template, threshold=self.confirm_threshold
+            )
+        )
+        candidates = []
+        layout = SupportLayout720p
+        for index, anchor in enumerate(anchors):
+
+            def region(x, w, start, end, *, anchor_y=anchor.y):
+                return _crop(frame_bgr, x, anchor_y + start, w, end - start)
+
+            servant, servant_score = self._best_match(
+                region(
+                    layout.SERVANT_BOX_X,
+                    layout.SERVANT_BOX_W,
+                    layout.SERVANT_DY_START,
+                    layout.SERVANT_DY_END,
+                ),
+                servant_templates,
+                self.servant_threshold,
+                crop_left=self.friend_lock_crop_left,
+            )
+            ce, ce_score = self._best_match(
+                region(layout.CE_BOX_X, layout.CE_BOX_W, layout.CE_DY_START, layout.CE_DY_END),
+                ce_templates,
+                self.ce_threshold,
+            )
+
+            def detected(template, threshold, x, w, start, end):
+                return (
+                    template is not None
+                    and match_template_score(region(x, w, start, end), template) >= threshold
+                )
+
+            candidates.append(
+                SupportRowCandidate(
+                    row_index=index,
+                    click_point=(
+                        layout.CLICK_X,
+                        min(frame_bgr.shape[0] - 10, max(10, anchor.y + layout.CLICK_DY)),
+                    ),
+                    row_box=_box(
+                        frame_bgr,
+                        layout.ROW_X,
+                        anchor.y + layout.ROW_TOP_OFFSET,
+                        layout.ROW_WIDTH,
+                        layout.ROW_HEIGHT,
+                    ),
+                    matched_servant=servant,
+                    servant_score=servant_score,
+                    matched_ce=ce,
+                    ce_score=ce_score,
+                    is_mlb=detected(
+                        self.mlb_template,
+                        self.mlb_threshold,
+                        layout.MLB_STAR_X,
+                        layout.MLB_STAR_W,
+                        layout.MLB_DY_START,
+                        layout.MLB_DY_END,
+                    ),
+                    is_friend=detected(
+                        self.friend_template,
+                        self.friend_threshold,
+                        layout.FRIEND_ICON_X,
+                        layout.FRIEND_ICON_W,
+                        layout.FRIEND_DY_START,
+                        layout.FRIEND_DY_END,
+                    ),
+                    skills_maxed=tuple(
+                        detected(
+                            self.skill_ten_template,
+                            self.skill_ten_threshold,
+                            x,
+                            layout.SKILL_TEN_W,
+                            layout.SKILL_TEN_DY_START,
+                            layout.SKILL_TEN_DY_END,
+                        )
+                        for x in layout.SKILL_TEN_XS
+                    ),
+                )
+            )
+        return SupportScreenSnapshot(
+            rows=tuple(candidates), scrollbar=scrollbar, no_supports_found=no_supports_found
+        )

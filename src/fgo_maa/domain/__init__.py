@@ -28,6 +28,19 @@ from .plan import (
     TurnPlan,
     WavePlan,
 )
+from .support_policy import (
+    ScrollbarState,
+    SupportActionKind,
+    SupportClass,
+    SupportDecision,
+    SupportFallbackMode,
+    SupportPolicy,
+    SupportRowCandidate,
+    SupportScreenSnapshot,
+    SupportSelectionMode,
+    SupportSelectionStateMachine,
+    matches_support_policy,
+)
 
 __all__ = [
     "DEFAULT_CARD_PRIORITY",
@@ -55,4 +68,15 @@ __all__ = [
     "TurnContext",
     "plan_command_cards",
     "rank_command_cards",
+    "ScrollbarState",
+    "SupportActionKind",
+    "SupportClass",
+    "SupportDecision",
+    "SupportFallbackMode",
+    "SupportPolicy",
+    "SupportRowCandidate",
+    "SupportScreenSnapshot",
+    "SupportSelectionMode",
+    "SupportSelectionStateMachine",
+    "matches_support_policy",
 ]

@@ -1,0 +1,193 @@
+"""Pure support selection rules and refresh bookkeeping."""
+
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class SupportSelectionMode(StrEnum):
+    FIRST = "first"
+    PREFERRED = "preferred"
+    MANUAL = "manual"
+
+
+class SupportFallbackMode(StrEnum):
+    FIRST = "first"
+    MANUAL = "manual"
+    ABORT = "abort"
+
+
+class SupportClass(StrEnum):
+    NONE = "none"
+    ALL = "all"
+    SABER = "saber"
+    ARCHER = "archer"
+    LANCER = "lancer"
+    RIDER = "rider"
+    CASTER = "caster"
+    ASSASSIN = "assassin"
+    BERSERKER = "berserker"
+    EXTRA = "extra"
+    MIX = "mix"
+
+
+class ScrollbarState(StrEnum):
+    TOP = "top"
+    MOVED = "moved"
+    BOTTOM = "bottom"
+    ABSENT = "absent"
+
+
+class SupportActionKind(StrEnum):
+    SELECT_ROW = "select_row"
+    SCROLL_DOWN = "scroll_down"
+    SWITCH_CLASS = "switch_class"
+    REFRESH = "refresh"
+    FALLBACK_FIRST = "fallback_first"
+    WAIT_MANUAL = "wait_manual"
+    ABORT = "abort"
+
+
+class SupportPolicy(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    mode: SupportSelectionMode = SupportSelectionMode.FIRST
+    support_class: SupportClass = SupportClass.NONE
+    also_check_all: bool = False
+    servants: tuple[str, ...] = ()
+    craft_essences: tuple[str, ...] = ()
+    mlb_only: bool = False
+    friends_only: bool = False
+    skill_max: tuple[bool, bool, bool] = (False, False, False)
+    swipes_per_update: int = Field(default=6, ge=0, le=30)
+    max_updates: int = Field(default=3, ge=0, le=30)
+    refresh_cooldown_sec: float = Field(default=10.0, ge=0.0, le=60.0)
+    fallback: SupportFallbackMode = SupportFallbackMode.FIRST
+
+
+class SupportRowCandidate(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    row_index: int = Field(ge=0)
+    click_point: tuple[int, int]
+    row_box: tuple[int, int, int, int]
+    matched_servant: str | None = None
+    servant_score: float = 0.0
+    matched_ce: str | None = None
+    ce_score: float = 0.0
+    is_mlb: bool = False
+    is_friend: bool = False
+    skills_maxed: tuple[bool, bool, bool] = (False, False, False)
+
+
+class SupportScreenSnapshot(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    rows: tuple[SupportRowCandidate, ...] = ()
+    scrollbar: ScrollbarState = ScrollbarState.TOP
+    no_supports_found: bool = False
+
+
+class SupportDecision(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    kind: SupportActionKind
+    row: SupportRowCandidate | None = None
+    target_class: SupportClass | None = None
+    wait_seconds: float = 0.0
+    reason: str = ""
+
+
+def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> bool:
+    """Names are already filtered by the scanner's supplied template mappings."""
+    return not (
+        (policy.friends_only and not row.is_friend)
+        or (policy.servants and row.matched_servant is None)
+        or (policy.craft_essences and row.matched_ce is None)
+        or (policy.mlb_only and not row.is_mlb)
+        or any(
+            required and not actual
+            for required, actual in zip(policy.skill_max, row.skills_maxed, strict=True)
+        )
+    )
+
+
+class SupportSelectionStateMachine:
+    """Decisions consume swipe budgets; only confirmed refreshes consume updates."""
+
+    def __init__(self, policy: SupportPolicy) -> None:
+        self.policy = policy
+        self.last_refresh_time: float | None = None
+        self.reset()
+
+    def reset(self, *, reset_cooldown: bool = False) -> None:
+        self.swipes_in_current_pass = 0
+        self.updates_performed = 0
+        self.on_all_tab = False
+        if reset_cooldown:
+            self.last_refresh_time = None
+
+    def refresh_wait_seconds(self, now: float) -> float:
+        if self.last_refresh_time is None:
+            return 0.0
+        return max(0.0, self.policy.refresh_cooldown_sec - max(0.0, now - self.last_refresh_time))
+
+    def record_refresh(self, now: float) -> None:
+        self.last_refresh_time = now
+        self.updates_performed += 1
+        self.swipes_in_current_pass = 0
+        self.on_all_tab = False
+
+    def decide(self, snapshot: SupportScreenSnapshot, *, now: float) -> SupportDecision:
+        if self.policy.mode == SupportSelectionMode.MANUAL:
+            return SupportDecision(kind=SupportActionKind.WAIT_MANUAL, reason="manual_mode")
+        if self.policy.mode == SupportSelectionMode.FIRST:
+            if snapshot.rows:
+                return SupportDecision(kind=SupportActionKind.SELECT_ROW, row=snapshot.rows[0])
+            return SupportDecision(kind=SupportActionKind.FALLBACK_FIRST)
+
+        no_more_friends = (
+            self.policy.friends_only
+            and bool(snapshot.rows)
+            and not any(row.is_friend for row in snapshot.rows)
+        )
+        if not snapshot.no_supports_found and not no_more_friends:
+            for row in snapshot.rows:
+                if matches_support_policy(row, self.policy):
+                    return SupportDecision(kind=SupportActionKind.SELECT_ROW, row=row)
+            if (
+                snapshot.scrollbar in (ScrollbarState.TOP, ScrollbarState.MOVED)
+                and self.swipes_in_current_pass < self.policy.swipes_per_update
+            ):
+                self.swipes_in_current_pass += 1
+                return SupportDecision(kind=SupportActionKind.SCROLL_DOWN, reason="scroll_for_more")
+
+        if (
+            self.policy.also_check_all
+            and not self.on_all_tab
+            and self.policy.support_class not in (SupportClass.ALL, SupportClass.NONE)
+        ):
+            self.on_all_tab = True
+            self.swipes_in_current_pass = 0
+            return SupportDecision(
+                kind=SupportActionKind.SWITCH_CLASS,
+                target_class=SupportClass.ALL,
+                reason="also_check_all",
+            )
+        if self.updates_performed < self.policy.max_updates:
+            return SupportDecision(
+                kind=SupportActionKind.REFRESH,
+                wait_seconds=self.refresh_wait_seconds(now),
+                reason=(
+                    "early_refresh"
+                    if snapshot.scrollbar in (ScrollbarState.BOTTOM, ScrollbarState.ABSENT)
+                    else "refresh_list"
+                ),
+            )
+        return SupportDecision(
+            kind={
+                SupportFallbackMode.FIRST: SupportActionKind.FALLBACK_FIRST,
+                SupportFallbackMode.MANUAL: SupportActionKind.WAIT_MANUAL,
+                SupportFallbackMode.ABORT: SupportActionKind.ABORT,
+            }[self.policy.fallback]
+        )
