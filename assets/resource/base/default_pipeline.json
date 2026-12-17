@@ -1,0 +1,23 @@
+{
+  "Default": {
+    "rate_limit": 500,
+    "timeout": 20000
+  },
+  "TemplateMatch": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "threshold": 0.78,
+        "method": 5
+      }
+    }
+  },
+  "Click": {
+    "action": {
+      "type": "Click",
+      "param": {
+        "contact": 0
+      }
+    }
+  }
+}

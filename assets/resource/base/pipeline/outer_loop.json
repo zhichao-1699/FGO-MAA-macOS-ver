@@ -1,0 +1,335 @@
+{
+  "OuterLoop_Start": {
+    "doc": "M1 outer-loop entry: dispatches from Support, Party, Battle, or Post-Battle screens.",
+    "recognition": {
+      "type": "DirectHit"
+    },
+    "action": {
+      "type": "DoNothing"
+    },
+    "next": [
+      "[JumpBack]Popup_ConnectionRetry",
+      "[JumpBack]Popup_FriendRequest",
+      "[JumpBack]Popup_StorySkip",
+      "[JumpBack]Popup_CloseDialog",
+      "Support_SelectFirst",
+      "Party_StartQuest",
+      "Battle_ClickAttack",
+      "Battle_SelectTempCards",
+      "Result_RepeatQuest",
+      "Result_DropsNext",
+      "Result_Bond",
+      "Result_MasterExp",
+      "Refill_DetectedStop"
+    ]
+  },
+
+  "Popup_ConnectionRetry": {
+    "doc": "Intercept network retry dialog and tap Retry.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/retry.png"],
+        "roi": [640, 460, 420, 170],
+        "threshold": 0.8
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1500
+  },
+
+  "Popup_FriendRequest": {
+    "doc": "Reject post-battle friend request popup.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/friend_reject.png"],
+        "roi": [180, 500, 420, 140],
+        "threshold": 0.8
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 800
+  },
+
+  "Popup_StorySkip": {
+    "doc": "Tap Story Skip button when present, then confirm.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/story_skip.png"],
+        "roi": [1080, 0, 200, 90],
+        "threshold": 0.8
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 500,
+    "next": [
+      "Popup_StorySkipConfirm"
+    ]
+  },
+
+  "Popup_StorySkipConfirm": {
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/story_skip_yes.png"],
+        "roi": [640, 480, 380, 140],
+        "threshold": 0.8
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1000
+  },
+
+  "Popup_CloseDialog": {
+    "doc": "Dismiss generic Close button popups (e.g. Bond 10 CE detail).",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/close.png"],
+        "roi": [460, 520, 360, 160],
+        "threshold": 0.82
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 600
+  },
+
+  "Support_SelectFirst": {
+    "doc": "M1 minimal support picker: detect Support screen and tap first support row.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/support_header.png"],
+        "roi": [0, 0, 520, 120],
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [640, 270, 80, 40]
+      }
+    },
+    "post_delay": 1000,
+    "next": [
+      "[JumpBack]Popup_ConnectionRetry",
+      "[JumpBack]Popup_StorySkip",
+      "Party_StartQuest",
+      "Battle_ClickAttack"
+    ]
+  },
+
+  "Party_StartQuest": {
+    "doc": "Confirm party and enter battle.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/start_quest.png"],
+        "roi": [1000, 580, 280, 140],
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1500,
+    "timeout": 45000,
+    "next": [
+      "[JumpBack]Popup_ConnectionRetry",
+      "[JumpBack]Popup_StorySkip",
+      "Battle_ClickAttack"
+    ]
+  },
+
+  "Battle_ClickAttack": {
+    "doc": "Battle idle state: click Attack button to open command cards.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/battle_attack.png"],
+        "roi": [1020, 510, 250, 200],
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1200,
+    "next": [
+      "Battle_SelectTempCards"
+    ]
+  },
+
+  "Battle_SelectTempCards": {
+    "doc": "M1 temporary card picker: wait for Attack screen Back button then tap 3 cards.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/battle_card_back.png"],
+        "roi": [1080, 580, 200, 140],
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "FgoM1TempPickCards"
+      }
+    },
+    "post_delay": 2500,
+    "timeout": 90000,
+    "next": [
+      "[JumpBack]Popup_ConnectionRetry",
+      "[JumpBack]Popup_StorySkip",
+      "[JumpBack]Popup_FriendRequest",
+      "[JumpBack]Popup_CloseDialog",
+      "Battle_ClickAttack",
+      "Result_Bond",
+      "Result_MasterExp",
+      "Result_DropsNext",
+      "Result_RepeatQuest"
+    ]
+  },
+
+  "Result_Bond": {
+    "doc": "Post-battle Bond / Victory screen: tap safe area to advance.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/result_bond.png"],
+        "roi": [0, 0, 500, 160],
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [640, 620, 80, 40]
+      }
+    },
+    "post_delay": 800,
+    "next": [
+      "[JumpBack]Popup_ConnectionRetry",
+      "[JumpBack]Popup_FriendRequest",
+      "[JumpBack]Popup_CloseDialog",
+      "Result_Bond",
+      "Result_MasterExp",
+      "Result_DropsNext",
+      "Result_RepeatQuest"
+    ]
+  },
+
+  "Result_MasterExp": {
+    "doc": "Post-battle Master/Mystic Code EXP screen: tap safe area to advance.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/result_exp.png"],
+        "roi": [0, 0, 500, 160],
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [640, 620, 80, 40]
+      }
+    },
+    "post_delay": 800,
+    "next": [
+      "[JumpBack]Popup_ConnectionRetry",
+      "[JumpBack]Popup_FriendRequest",
+      "[JumpBack]Popup_CloseDialog",
+      "Result_MasterExp",
+      "Result_DropsNext",
+      "Result_RepeatQuest"
+    ]
+  },
+
+  "Result_DropsNext": {
+    "doc": "Drops / Rewards screen: click Next button in bottom-right.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/drops_next.png"],
+        "roi": [980, 600, 290, 120],
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "Click"
+    },
+    "post_delay": 1000,
+    "next": [
+      "[JumpBack]Popup_ConnectionRetry",
+      "[JumpBack]Popup_FriendRequest",
+      "[JumpBack]Popup_StorySkip",
+      "[JumpBack]Popup_CloseDialog",
+      "Result_RepeatQuest",
+      "Result_DropsNext"
+    ]
+  },
+
+  "Result_RepeatQuest": {
+    "doc": "Repeat Quest dialog: click Repeat if under max_runs, else stop cleanly.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/repeat_quest.png"],
+        "roi": [640, 480, 420, 160],
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "FgoM1RepeatOrStop"
+      }
+    },
+    "post_delay": 1200,
+    "timeout": 30000,
+    "next": [
+      "[JumpBack]Popup_ConnectionRetry",
+      "Refill_DetectedStop",
+      "Support_SelectFirst",
+      "Party_StartQuest"
+    ]
+  },
+
+  "Refill_DetectedStop": {
+    "doc": "Safety stop when AP Refill dialog appears (M1 never burns apples/SQ without explicit opt-in).",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/ap_refill.png"],
+        "roi": [360, 40, 560, 140],
+        "threshold": 0.78
+      }
+    },
+    "action": {
+      "type": "StopTask"
+    }
+  },
+
+  "OuterLoop_Stop": {
+    "doc": "Clean stop node triggered when max_runs quota is reached.",
+    "recognition": {
+      "type": "DirectHit"
+    },
+    "action": {
+      "type": "StopTask"
+    }
+  }
+}

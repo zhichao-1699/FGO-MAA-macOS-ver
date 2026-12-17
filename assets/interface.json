@@ -1,0 +1,38 @@
+{
+  "interface_version": 2,
+  "name": "fgo-maa",
+  "version": "0.1.0",
+  "controller": [
+    {
+      "name": "PlayCover (macOS)",
+      "type": "PlayCover",
+      "playcover": {
+        "uuid": "com.bilibili.fatego"
+      }
+    },
+    {
+      "name": "macOS Window (ScreenCaptureKit)",
+      "type": "MacOS",
+      "macos": {
+        "title_regex": ".*命运-冠位指定.*",
+        "screencap": "ScreenCaptureKit",
+        "input": "PostToPid"
+      }
+    }
+  ],
+  "resource": [
+    {
+      "name": "国服 (CN)",
+      "path": [
+        "{PROJECT_DIR}/resource/base",
+        "{PROJECT_DIR}/resource/server/cn"
+      ]
+    }
+  ],
+  "task": [
+    {
+      "name": "M1 外循环冒烟 (首位助战+临时平A)",
+      "entry": "OuterLoop_Start"
+    }
+  ]
+}

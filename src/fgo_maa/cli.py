@@ -1,4 +1,4 @@
-"""CLI entrypoint for fgo-maa (M0 diagnostics & future task runner)."""
+"""CLI entrypoint for fgo-maa (M0 probe + M1 capture/crop/run)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,15 @@ from fgo_maa.controllers import (
     discover_playcover_windows,
     select_fgo_window,
 )
+from fgo_maa.engine import (
+    FgoRunner,
+    RunnerConfig,
+    connect_live_controller,
+    crop_template_image,
+    default_resource_dirs,
+    load_resource_stack,
+)
+from fgo_maa.engine.runner import capture_frame
 
 
 def _save_and_report_frame(label: str, image: np.ndarray, output_dir: Path) -> None:
@@ -34,6 +43,17 @@ def _save_and_report_frame(label: str, image: np.ndarray, output_dir: Path) -> N
         f"  [{label}] {status} | {report.width}x{report.height} ({ratio_flag}) | "
         f"mean={report.mean_brightness:.1f} std={report.std_dev:.1f} -> {out_path}"
     )
+
+
+def _next_fixture_path(fixtures_root: Path, scene: str) -> Path:
+    scene_dir = fixtures_root / scene
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    idx = 1
+    while True:
+        candidate = scene_dir / f"{scene}_{idx:02d}.png"
+        if not candidate.exists():
+            return candidate
+        idx += 1
 
 
 def _cmd_probe(args: argparse.Namespace) -> int:
@@ -188,6 +208,95 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_capture(args: argparse.Namespace) -> int:
+    mode = ControllerMode(args.mode)
+    ctrl, picked = connect_live_controller(
+        mode=mode,
+        playtools_address=args.address,
+        window_id=args.window_id,
+        window_keyword=args.window_keyword,
+    )
+    image, report = capture_frame(ctrl)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        out_path = _next_fixture_path(Path(args.fixtures_dir), args.scene)
+
+    if not cv2.imwrite(str(out_path), image):
+        print(f"ERROR: failed to write screenshot to {out_path}", file=sys.stderr)
+        return 1
+
+    status = "WARN(blank/grey)" if report.is_suspicious_blank else "OK"
+    ratio_flag = "16:9" if report.is_16_9 else f"NON-16:9 ({report.aspect_ratio:.3f})"
+    title = picked.window_title if picked else args.address or str(args.window_id)
+    print(
+        f"Captured [{status}] {report.width}x{report.height} ({ratio_flag}) "
+        f"from {title!r} -> {out_path}"
+    )
+    return 2 if report.is_suspicious_blank else 0
+
+
+def _cmd_crop(args: argparse.Namespace) -> int:
+    w, h = crop_template_image(
+        src_path=Path(args.source),
+        x=args.x,
+        y=args.y,
+        width=args.width,
+        height=args.height,
+        dst_path=Path(args.dest),
+    )
+    print(f"Cropped {w}x{h} template -> {args.dest}")
+    return 0
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    project_root = Path(args.project_root).resolve()
+    resource_dirs = default_resource_dirs(project_root, server=args.server)
+
+    if args.dry_check:
+        res = load_resource_stack(resource_dirs)
+        nodes = res.node_list
+        print(
+            f"Dry check OK | server={args.server} | bundles={[str(p) for p in resource_dirs]} | "
+            f"nodes={len(nodes)}"
+        )
+        if args.entry not in nodes:
+            print(
+                f"ERROR: entry node {args.entry!r} not found in loaded pipeline!",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Entry node {args.entry!r} verified.")
+        return 0
+
+    ctrl, picked = connect_live_controller(
+        mode=ControllerMode(args.mode),
+        playtools_address=args.address,
+        window_id=args.window_id,
+        window_keyword=args.window_keyword,
+    )
+    print(
+        f"Connected ({args.mode}) to "
+        f"{picked.window_title if picked else args.address or args.window_id}"
+    )
+    runner = FgoRunner(
+        RunnerConfig(
+            resource_dirs=resource_dirs,
+            log_dir=Path(args.log_dir),
+            save_draw=args.save_draw,
+            max_runs=args.max_runs,
+        ),
+        controller=ctrl,
+    )
+    ok = runner.run_task(entry=args.entry)
+    print(
+        f"Finished | ok={ok} | completed_runs={runner.stats.completed_runs} | "
+        f"turns={runner.stats.turns_played} | reason={runner.stats.stop_reason or 'done'}"
+    )
+    return 0 if ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fgo-maa",
@@ -205,7 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="all",
         help="Which controller channel(s) to probe (default: all)",
     )
-    probe.add_argument("--address", help="PlayTools TCP address, e.g. localhost:54321")
+    probe.add_argument("--address", help="PlayTools TCP address, e.g. localhost:1718")
     probe.add_argument("--window-id", type=int, help="macOS CGWindowID override")
     probe.add_argument("--uuid", help="Target iOS app bundle identifier override")
     probe.add_argument("--window-keyword", help="Substring to match target window title/bundle")
@@ -233,6 +342,76 @@ def build_parser() -> argparse.ArgumentParser:
         help="Request missing macOS ScreenCapture / Accessibility permissions",
     )
     probe.set_defaults(func=_cmd_probe)
+
+    capture = subparsers.add_parser(
+        "capture",
+        help="Capture a 1280x720 lossless PNG fixture from live PlayCover FGO",
+    )
+    capture.add_argument("scene", help="Scene name, e.g. support, party, battle_idle, drops")
+    capture.add_argument(
+        "--mode",
+        choices=["hybrid", "playcover", "macos"],
+        default="hybrid",
+        help="Controller channel (default: hybrid)",
+    )
+    capture.add_argument("--address", help="PlayTools TCP address override")
+    capture.add_argument("--window-id", type=int, help="macOS CGWindowID override")
+    capture.add_argument("--window-keyword", help="Substring to match target window")
+    capture.add_argument(
+        "--fixtures-dir",
+        default="tests/fixtures",
+        help="Root directory for scene fixtures (default: tests/fixtures)",
+    )
+    capture.add_argument("--out", help="Explicit output PNG path (overrides --fixtures-dir/scene)")
+    capture.set_defaults(func=_cmd_capture)
+
+    crop = subparsers.add_parser(
+        "crop",
+        help="Crop a lossless PNG template from a 720p fixture screenshot",
+    )
+    crop.add_argument("source", help="Source PNG path")
+    crop.add_argument("x", type=int)
+    crop.add_argument("y", type=int)
+    crop.add_argument("width", type=int)
+    crop.add_argument("height", type=int)
+    crop.add_argument("dest", help="Output template PNG path")
+    crop.set_defaults(func=_cmd_crop)
+
+    run = subparsers.add_parser(
+        "run",
+        help="Run a MaaFramework pipeline task (default: M1 OuterLoop_Start)",
+    )
+    run.add_argument(
+        "entry",
+        nargs="?",
+        default="OuterLoop_Start",
+        help="Pipeline entry node name (default: OuterLoop_Start)",
+    )
+    run.add_argument("--server", default="cn", help="Server resource overlay (default: cn)")
+    run.add_argument("--mode", choices=["hybrid", "playcover", "macos"], default="hybrid")
+    run.add_argument("--address", help="PlayTools TCP address override")
+    run.add_argument("--window-id", type=int, help="macOS CGWindowID override")
+    run.add_argument("--window-keyword", help="Substring to match target window")
+    run.add_argument(
+        "--max-runs",
+        type=int,
+        default=1,
+        help="Max runs before clean stop (default: 1)",
+    )
+    run.add_argument(
+        "--save-draw",
+        action="store_true",
+        help="Save MaaFramework recognition debug draws",
+    )
+    run.add_argument("--log-dir", default="debug/maa_logs", help="MaaFramework log directory")
+    run.add_argument("--project-root", default=".", help="Project root containing assets/")
+    run.add_argument(
+        "--dry-check",
+        action="store_true",
+        help="Load and validate resource bundles + entry node offline without connecting",
+    )
+    run.set_defaults(func=_cmd_run)
+
     return parser
 
 

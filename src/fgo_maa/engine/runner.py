@@ -1,0 +1,252 @@
+"""MaaFramework runner, resource stacking, fixture capture/crop helpers, and M1 actions."""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from maa.context import Context
+from maa.controller import Controller
+from maa.custom_action import CustomAction
+from maa.define import MaaMacOSInputMethodEnum
+from maa.resource import Resource
+from maa.tasker import Tasker
+
+from fgo_maa.controllers import (
+    ControllerMode,
+    DiscoveredTarget,
+    FrameReport,
+    analyze_frame,
+    create_controller,
+    discover_playcover_windows,
+    select_fgo_window,
+)
+
+logger = logging.getLogger(__name__)
+
+# Standard 1280x720 coordinates of the 5 command cards on FGO's Attack screen.
+CARD_SLOTS_720P: tuple[tuple[int, int], ...] = (
+    (130, 515),
+    (385, 515),
+    (640, 515),
+    (895, 515),
+    (1150, 515),
+)
+
+
+@dataclass
+class RunStats:
+    """Mutable runtime counters for an outer-loop session."""
+
+    completed_runs: int = 0
+    turns_played: int = 0
+    stop_reason: str = ""
+
+
+@dataclass(frozen=True)
+class RunnerConfig:
+    """Configuration for constructing an `FgoRunner`."""
+
+    resource_dirs: tuple[Path, ...]
+    log_dir: Path = Path("debug/maa_logs")
+    save_draw: bool = True
+    save_on_error: bool = True
+    debug_mode: bool = False
+    max_runs: int = 1
+    allow_refill: bool = False
+    extra_override: dict[str, Any] = field(default_factory=dict)
+
+
+def default_resource_dirs(project_root: Path, server: str = "cn") -> tuple[Path, ...]:
+    """Return stacked MaaFramework resource directories (`base` then `server/<server>`)."""
+    candidates = [
+        project_root / "assets" / "resource" / "base",
+        project_root / "assets" / "resource" / "server" / server.lower(),
+    ]
+    existing = tuple(p for p in candidates if p.exists())
+    if not existing:
+        raise FileNotFoundError(
+            f"No resource directories found under {project_root / 'assets' / 'resource'}"
+        )
+    return existing
+
+
+def load_resource_stack(resource_dirs: tuple[Path, ...]) -> Resource:
+    """Load multiple MaaFramework resource bundles in overlay order."""
+    if not resource_dirs:
+        raise ValueError("resource_dirs must not be empty")
+    resource = Resource()
+    resource.use_cpu()
+    for bundle_dir in resource_dirs:
+        if not bundle_dir.exists():
+            raise FileNotFoundError(f"Resource bundle directory does not exist: {bundle_dir}")
+        job = resource.post_bundle(bundle_dir).wait()
+        if not job.succeeded:
+            raise RuntimeError(f"Failed to load MaaFramework resource bundle: {bundle_dir}")
+    return resource
+
+
+def connect_live_controller(
+    *,
+    mode: ControllerMode = ControllerMode.HYBRID,
+    playtools_address: str | None = None,
+    window_id: int | None = None,
+    uuid: str = "",
+    window_keyword: str | None = None,
+    include_contact_byte: bool = True,
+) -> tuple[Controller, DiscoveredTarget | None]:
+    """Discover the running PlayCover FGO window (if needed) and connect a controller."""
+    picked: DiscoveredTarget | None = None
+    if mode in (ControllerMode.HYBRID, ControllerMode.MACOS) and (
+        window_id is None or (mode is ControllerMode.HYBRID and not playtools_address)
+    ):
+        targets = discover_playcover_windows()
+        picked = select_fgo_window(targets, keyword=window_keyword)
+        if picked is not None:
+            window_id = window_id if window_id is not None else picked.window_id
+            playtools_address = playtools_address or picked.playtools_address
+            uuid = uuid or picked.bundle_id
+
+    controller = create_controller(
+        mode,
+        playtools_address=playtools_address,
+        window_id=window_id,
+        uuid=uuid,
+        macos_input_method=MaaMacOSInputMethodEnum.PostToPid,
+        include_contact_byte=include_contact_byte,
+    )
+    job = controller.post_connection().wait()
+    if not job.succeeded:
+        raise RuntimeError(
+            f"Failed to connect {mode.value} controller "
+            f"(window_id={window_id}, address={playtools_address})"
+        )
+    return controller, picked
+
+
+def capture_frame(controller: Controller) -> tuple[np.ndarray, FrameReport]:
+    """Capture a single BGR frame from a connected controller and run diagnostics."""
+    job = controller.post_screencap().wait()
+    if not job.succeeded:
+        raise RuntimeError("Controller screencap failed")
+    image = controller.cached_image
+    if image is None or image.size == 0:
+        raise RuntimeError("Controller returned empty image")
+    return image, analyze_frame(image)
+
+
+def crop_template_image(
+    src_path: Path,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    dst_path: Path,
+) -> tuple[int, int]:
+    """Crop a lossless PNG template `(x, y, width, height)` from a captured fixture."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Crop width/height must be positive, got {width}x{height}")
+    image = cv2.imread(str(src_path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise FileNotFoundError(f"Failed to read source image: {src_path}")
+
+    img_h, img_w = image.shape[:2]
+    if x < 0 or y < 0 or x + width > img_w or y + height > img_h:
+        raise ValueError(
+            f"Crop box ({x}, {y}, {width}, {height}) out of bounds for image {img_w}x{img_h}"
+        )
+
+    cropped = image[y : y + height, x : x + width]
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(dst_path), cropped):
+        raise RuntimeError(f"Failed to write cropped template: {dst_path}")
+    return width, height
+
+
+class _M1TempPickCardsAction(CustomAction):
+    """Temporary M1 battle action: clicks 3 normal command cards to advance easy quests."""
+
+    def __init__(self, stats: RunStats) -> None:
+        super().__init__()
+        self._stats = stats
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        ctrl = context.tasker.controller
+        for x, y in CARD_SLOTS_720P[:3]:
+            job = ctrl.post_click(x, y).wait()
+            if not job.succeeded:
+                return CustomAction.RunResult(success=False)
+            time.sleep(0.28)
+        self._stats.turns_played += 1
+        return CustomAction.RunResult(success=True)
+
+
+class _M1RepeatQuotaAction(CustomAction):
+    """Tracks completed runs on Repeat screen; clicks Repeat if under quota, else stops."""
+
+    def __init__(self, stats: RunStats, max_runs: int) -> None:
+        super().__init__()
+        self._stats = stats
+        self._max_runs = max_runs
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        self._stats.completed_runs += 1
+        if self._max_runs > 0 and self._stats.completed_runs >= self._max_runs:
+            self._stats.stop_reason = (
+                f"Reached max_runs ({self._stats.completed_runs}/{self._max_runs})"
+            )
+            context.override_next(argv.node_name, ["OuterLoop_Stop"])
+            return CustomAction.RunResult(success=True)
+
+        box = argv.box
+        cx = int(box[0] + box[2] // 2)
+        cy = int(box[1] + box[3] // 2)
+        ok = context.tasker.controller.post_click(cx, cy).wait().succeeded
+        return CustomAction.RunResult(success=bool(ok))
+
+
+class FgoRunner:
+    """High-level orchestrator binding MaaFramework Resource, Controller, and Tasker."""
+
+    def __init__(self, config: RunnerConfig, controller: Controller | None = None) -> None:
+        self.config = config
+        self.stats = RunStats()
+
+        config.log_dir.mkdir(parents=True, exist_ok=True)
+        Tasker.set_log_dir(config.log_dir)
+        Tasker.set_save_draw(config.save_draw)
+        Tasker.set_save_on_error(config.save_on_error)
+        Tasker.set_debug_mode(config.debug_mode)
+
+        self.resource = load_resource_stack(config.resource_dirs)
+        self._register_builtin_customs()
+
+        self.tasker = Tasker()
+        if not self.tasker.bind(self.resource, controller):
+            raise RuntimeError("Failed to bind Resource/Controller to MaaFramework Tasker")
+
+    def _register_builtin_customs(self) -> None:
+        self.resource.register_custom_action(
+            "FgoM1TempPickCards",
+            _M1TempPickCardsAction(self.stats),
+        )
+        self.resource.register_custom_action(
+            "FgoM1RepeatOrStop",
+            _M1RepeatQuotaAction(self.stats, max_runs=self.config.max_runs),
+        )
+
+    def run_task(
+        self,
+        entry: str = "OuterLoop_Start",
+        pipeline_override: dict[str, Any] | None = None,
+    ) -> bool:
+        merged_override = dict(self.config.extra_override)
+        if pipeline_override:
+            merged_override.update(pipeline_override)
+        job = self.tasker.post_task(entry, merged_override or None).wait()
+        return bool(job.succeeded)
