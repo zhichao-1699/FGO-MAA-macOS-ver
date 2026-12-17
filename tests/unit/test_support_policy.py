@@ -35,7 +35,13 @@ def machine(**kwargs):
         ({"friends_only": True}, {}, False),
         ({"friends_only": True}, {"is_friend": True}, True),
         ({"servants": ("wanted",)}, {}, False),
+        ({"servants": ("wanted",)}, {"matched_servant": "other"}, False),
         ({"servants": ("wanted",)}, {"matched_servant": "wanted"}, True),
+        (
+            {"craft_essences": ("ce",), "mlb_only": True},
+            {"matched_ce": "other", "is_mlb": True},
+            False,
+        ),
         ({"craft_essences": ("ce",), "mlb_only": True}, {"matched_ce": "ce"}, False),
         ({"craft_essences": ("ce",), "mlb_only": True}, {"is_mlb": True}, False),
         ({"craft_essences": ("ce",), "mlb_only": True}, {"matched_ce": "ce", "is_mlb": True}, True),

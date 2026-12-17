@@ -99,11 +99,11 @@ class SupportDecision(BaseModel):
 
 
 def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> bool:
-    """Names are already filtered by the scanner's supplied template mappings."""
+    """Return True if a scanned support row satisfies every requirement in `policy`."""
     return not (
         (policy.friends_only and not row.is_friend)
-        or (policy.servants and row.matched_servant is None)
-        or (policy.craft_essences and row.matched_ce is None)
+        or (policy.servants and row.matched_servant not in policy.servants)
+        or (policy.craft_essences and row.matched_ce not in policy.craft_essences)
         or (policy.mlb_only and not row.is_mlb)
         or any(
             required and not actual
