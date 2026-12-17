@@ -11,11 +11,12 @@
 
 ## 本机工具链与环境
 - 目标平台：`arm64` macOS 27.3 + `/Applications/PlayCover.app`（`4.0.0.maa`）+ 国服 FGO（16:9 / 720p 基准，M0 实机核验）
-- 本机 Codex：`/opt/homebrew/bin/codex`（`0.154.0`），走 `codex exec --worktree` 派单（`codex mcp-server` 已在 0.149+ 上游移除）
+- 本机 Codex：`/opt/homebrew/bin/codex`（`0.154.0`），走 `codex exec --worktree --ephemeral` 派单（不污染 Codex App 历史；`codex mcp-server` 已在 0.149+ 上游移除）
 - **Codex 固定档位**：`-m gpt-6-astra -c model_reasoning_effort=medium`（实测可用，严禁擅自升降档）
 - Git 仓库：独立仓库，远程 `origin` 为 `git@github.com:zhichao-1699/FGO-automation-from-MAA-framework.git`
-- Python 环境：`uv` + Python 3.12 + `maafw`（M0 安装初始化）
-- 运行 / 测试：待 M0 初始化后填入
+- Python 环境：`uv`（`0.13.17`）+ Python 3.12.16 + `maafw==6.0.0`（`.venv` 已建）
+- 运行：`.venv/bin/fgo-maa probe --address localhost:<port>`（或 `uv run fgo-maa ...`）
+- 测试与检查：`.venv/bin/pytest` && `.venv/bin/ruff check src tests`
 
 ## 架构硬约束
 - **控制层三通道**：保留 `hybrid`（`CustomController`：ScreenCaptureKit 截屏 + MaaTools TCP 触控，针对 macOS 27.3）、`playcover`（纯 MaaTools）、`macos`（纯 ScreenCaptureKit+系统输入），M0 实机定默认。

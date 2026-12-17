@@ -1,0 +1,12 @@
+# fgo-maa 架构与排坑决策账本（Decision Ledger）
+
+> 记录已拍板的架构选择、实机探测事实与被否决的方案，防止跨会话与多 Agent 反复翻案。
+
+| 日期 | 编号 | 决策主题 | 最终结论 | 原因 / 事实依据 |
+| :--- | :--- | :--- | :--- | :--- |
+| 2026-12-17 | D-001 | 主力区服与资源分层 | 国服（CN）为主，保留 `base/ + server/<cn\|jp\|en>/` 叠加 | 降低首期模板维护成本，OCR 选用中文 PPOCRv4，后续扩服零侵入 |
+| 2026-12-17 | D-002 | 画面分辨率基准 | 约定 PlayCover 16:9（720p 逻辑基准），M0 实机校验 | 规避 FGO 非 16:9 蓝边与超宽屏布局偏移 |
+| 2026-12-17 | D-003 | macOS 27.3 控制层策略 | 同时保留 `hybrid` / `playcover` / `macos` 三通道 | macOS 27.3 下 PlayTools 进程内截屏可能失效；`hybrid` 用 ScreenCaptureKit 截屏（按 MaaTools `RECT` 精确裁掉窗口标题栏）+ MaaTools TCP 触控，兼顾稳帧与后台不抢鼠标 |
+| 2026-12-17 | D-004 | 剧本格式与外部兼容 | 统一内部 `BattlePlan` IR（YAML）+ 可插拔 `importers/`（YAML / FGA / Chaldea） | 既可读易扩展，又兼容社区 FGA 作业与 Chaldea/Laplace 导出 |
+| 2026-12-17 | D-005 | Codex 集成方式与固定档位 | 采用 `codex exec --worktree --ephemeral`，固定 `-m gpt-6-astra -c model_reasoning_effort=medium` | `codex-cli 0.154.0` 已移除上游 `codex mcp-server`；`--ephemeral` 防止污染 Codex App 历史；实测 `gpt-6-astra` 为 Plus 账号可用 slug |
+| 2026-12-17 | D-006 | 前后端与扩展机制 | 前期 CLI + 保留 `interface.json`，后期本地 Web 控制台；双层扩展（`tasks/` + `hooks/`） | 核壳分离，方便拓展星见茶壶、掉落统计等个人功能并练手前端 Vibe Coding |

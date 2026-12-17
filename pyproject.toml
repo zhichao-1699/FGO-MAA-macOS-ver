@@ -1,0 +1,40 @@
+[project]
+name = "fgo-maa"
+version = "0.1.0"
+description = "FGO automation tool for Apple Silicon Mac (PlayCover) built on MaaFramework"
+requires-python = ">=3.12"
+dependencies = [
+    "maafw>=5.0.0",
+    "numpy>=2.0.0",
+    "opencv-python-headless>=4.10.0",
+    "pydantic>=2.10.0",
+    "pyyaml>=6.0.2",
+]
+
+[project.scripts]
+fgo-maa = "fgo_maa.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fgo_maa"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
