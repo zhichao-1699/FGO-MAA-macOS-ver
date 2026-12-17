@@ -40,4 +40,5 @@ def dump_plan_yaml(plan: BattlePlan) -> str:
 
 
 def save_plan_yaml(plan: BattlePlan, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(dump_plan_yaml(plan), encoding="utf-8")

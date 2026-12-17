@@ -150,7 +150,10 @@ def import_fga_config(data: Mapping[str, Any]) -> BattlePlan:
         raw = data["card_priority"]
         if not isinstance(raw, str):
             raise PlanParseError("FGA card_priority must be a string")
-        priorities = [CardPriorityRule.from_fga_string(line) for line in raw.split("\n")]
+        lines = raw.splitlines()
+        if not lines:
+            raise PlanParseError("FGA card_priority must not be empty")
+        priorities = [CardPriorityRule.from_fga_string(line) for line in lines]
         if len(priorities) == 1:
             default_priority = priorities[0]
         else:
