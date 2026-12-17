@@ -1,0 +1,17 @@
+# 示例每日清体队列（支持 AP 预算自动排程与失败跳过策略）
+name: daily-ap-clear
+ap_budget: 140
+on_failure: skip
+items:
+  - name: 白纸化地球本
+    kind: battle
+    plan_path: scripts/example_3t.yaml
+    max_runs: 3
+    ap_per_run: 40
+    teapot: true
+  - name: 清理礼物盒狗粮
+    kind: gift_box
+    max_runs: 1
+    ap_per_run: 0
+    params:
+      max_ember_stack: 4

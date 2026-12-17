@@ -16,7 +16,11 @@
     - `specs/M3-01-support-policy-and-scanner.md`（Codex 实现、主控审阅并加固 `matches_support_policy` 合入）：`domain/support_policy.py` + `vision/support_scanner.py`（含裁左避好友锁、透明掩码匹配、滚动条 4 态判定与 10s 刷新冷却状态机）。
     - `specs/M3-02-advanced-cards-and-servant-tracker.md`（Codex 实现、主控审阅并修复 2 处助战缓存边界合入）：`domain/card_planner.py`（从者优先/色链/Mighty/EX 链/尾卡重排/洗牌）+ `domain/servant_state.py`（换人/替补/1~2 人减员技能目标偏移/变身与限时变色）+ `vision/servant_tracker.py`。
     - 主控集成：`agent/support_actions.py`（`FgoM3SupportSelectAction`）、`agent/battle_actions.py`（追踪+减员适配+按需详情页采样+御主洗牌）、`engine/runner.py`、`importers/fga_importer.py`、`cli.py`（`--support-*` 参数）与 `tests/unit/test_m3_integration.py`。
-- **全量验证状态**：`.venv/bin/pytest` **321 passed (0 skipped)**，`.venv/bin/ruff check src tests` **All checks passed!**。
+  - **M4（代码与离线全量通过，待 M2~M4 联合实机验收）**：
+    - `specs/M4-01-hooks-and-telemetry.md`（Codex 实现、主控审阅加固多线程锁与局末复位后合入）：`hooks/events.py`（`HookBus` 异常隔离）、`hooks/builtin.py`（`TelemetryHook` / `NotifierHook`）、`engine/telemetry.py`（SQLite WAL + JSONL 导出）。
+    - `specs/M4-02-chaldea-and-task-planners.md`（Codex 实现、主控审阅合入）：`importers/chaldea_importer.py`（Chaldea/Laplace JSON 嗅探与导入）+ `tasks/base.py`（`TaskRegistry`）+ `tasks/planners.py`（抽箱 / 礼物盒国服 OCR 堆叠解析 / 普通+附加技能升级 / 每日队列 AP 预算编排）。
+    - 主控集成：实机裁入 `assets/resource/server/cn/image/outer/teapot_off.png`，实现 `hooks/teapot.py`（星见茶壶自动勾选与配额耗尽关回）、`tasks/plugins.py`、`engine/runner.py`（事件总线+Telemetry+茶壶动作桥接）、`cli.py`（自动识别 Chaldea JSON、`--teapot`/`--max-teapots`/`--telemetry-db`、`stats`、`task` 子命令）、`scripts/example_daily_queue.yaml` 与 `tests/unit/test_m4_integration.py`。
+- **全量验证状态**：`.venv/bin/pytest` **484 passed (0 skipped)**，`.venv/bin/ruff check src tests` **All checks passed!**。
 - **本地未提交但持续复用的目录（均在 `.gitignore`）**：
   - `refs/`：上游只读浅克隆（`MaaFramework`、`FGA`、`MaaAssistantArknights`）
   - `tests/fixtures/`：本机实采的 13 张国服 `1280×720` 实机夹具（`support`、`party`、`battle_idle_01/02`、`battle_cards_01`、`result_bond`、`result_exp`、`drops`、`repeat`、`friend_request`、`ap_refill_01/02`、`terminal`）
@@ -43,12 +47,11 @@
 4. Codex 交回后：主控检查 `git status --short` 白名单 → 通读全部代码/diff → 亲自运行 `pytest` + `ruff` → fast-forward 合入 `main` → `git worktree remove` + `git branch -d` → 审阅发现的小问题由主控直接修好并重测。
 
 ## 4. 下次会话直接接续入口
-1. **入口 A（推荐先做）——M2/M3 实机联调与模板补全**：
-   - 运行一套实机 3T 剧本与智能助战验证：
-     `.venv/bin/fgo-maa run --fga-cmd "<剧本串>" --support-mode preferred --support-class caster --support-friends-only --support-mlb --max-runs 2 --save-draw`
-   - 若需指定具体助战从者/礼装：用 `fgo-maa capture support` + `fgo-maa crop` 将头像/礼装裁入 `assets/support_templates/servants/<name>.png` 与 `ces/<name>.png`，然后传 `--support-servant <name> --support-ce <name>`。
-   - 顺手可补采 `resist.png`、`stun.png`、`retry.png` 模板。
-2. **入口 B——正式启动 Milestone 4（双层扩展生态与效率工具）**：
-   - **Codex 块级任务 `M4-01`（生命周期 Hook 总线 + SQLite 掉落/耗时统计）**：`src/fgo_maa/hooks/` 事件总线与内置 Hook 契约 + `src/fgo_maa/engine/telemetry.py`（SQLite 持久化单局耗时/回合数/掉落/刷本次数查询）；
-   - **Codex 块级任务 `M4-02`（Chaldea/Laplace 导入器）**：`src/fgo_maa/importers/chaldea_importer.py`；
-   - **主控负责**：星见茶壶 Hook（`hooks/teapot.py`）、无限池抽箱 / 礼物盒 / 附加技能升级等按需插件与实机模板采集。
+1. **入口 A（推荐先做）——M2 + M3 + M4 联合实机一次性验收**：
+   - 运行一套实机 3T 剧本 + 智能助战 + 星见茶壶 + Telemetry 统计验证：
+     `.venv/bin/fgo-maa run --fga-cmd "<剧本串>" --support-mode preferred --support-class caster --support-friends-only --support-mlb --teapot --max-teapots 1 --max-runs 2 --save-draw`
+   - 跑完后直接检查统计入库：`.venv/bin/fgo-maa stats`。
+   - 顺手可补采特定从者/礼装助战模板至 `assets/support_templates/{servants,ces}/` 以及 `resist.png`、`stun.png`、`retry.png`。
+2. **入口 B——启动 Milestone 5（本地 Web 控制台）**：
+   - **Codex 块级任务 `M5-01`**：`src/fgo_maa/web/api.py`（FastAPI REST + WebSocket 实时事件流推送 + 剧本 CRUD/FGA & Chaldea 导入 + SQLite 统计与任务队列接口）；
+   - **主控负责**：现代前端 Web UI（剧本编辑器、任务启停与助战/茶壶开关、实时日志与识别标注图查看、掉落与耗时统计看板）及端到端联调。

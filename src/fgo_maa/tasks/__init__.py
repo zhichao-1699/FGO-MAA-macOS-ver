@@ -30,6 +30,14 @@ from .planners import (
     parse_gift_stack_count,
     should_claim_gift_item,
 )
+from .plugins import (
+    DailyQueueTaskPlugin,
+    GiftBoxTaskPlugin,
+    LotteryTaskPlugin,
+    SkillUpgradeTaskPlugin,
+    create_default_task_registry,
+    parse_skill_target_spec_string,
+)
 
 __all__ = [
     "TaskKind",
@@ -58,4 +66,10 @@ __all__ = [
     "DailyQueueConfig",
     "PlannedQueueStep",
     "DailyQueuePlanner",
+    "LotteryTaskPlugin",
+    "GiftBoxTaskPlugin",
+    "SkillUpgradeTaskPlugin",
+    "DailyQueueTaskPlugin",
+    "create_default_task_registry",
+    "parse_skill_target_spec_string",
 ]

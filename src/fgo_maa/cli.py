@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
+import yaml
 from maa.define import MaaMacOSInputMethodEnum, MaaMacOSPermissionEnum
 from maa.library import Library
 from maa.toolkit import Toolkit
+from pydantic import ValidationError
 
 from fgo_maa.controllers import (
     ControllerMode,
@@ -30,13 +33,30 @@ from fgo_maa.domain.support_policy import (
 from fgo_maa.engine import (
     FgoRunner,
     RunnerConfig,
+    TelemetryStore,
     connect_live_controller,
     crop_template_image,
     default_resource_dirs,
     load_resource_stack,
 )
 from fgo_maa.engine.runner import capture_frame
-from fgo_maa.importers import load_fga_json_file, load_plan_yaml, parse_fga_command
+from fgo_maa.importers import (
+    import_chaldea_config,
+    import_fga_config,
+    is_chaldea_format,
+    load_plan_yaml,
+    parse_fga_command,
+)
+from fgo_maa.tasks import (
+    DailyQueueConfig,
+    DailyQueuePlanner,
+    LotteryConfig,
+    LotteryTaskPlugin,
+    SkillUpgradeConfig,
+    SkillUpgradeTaskPlugin,
+    create_default_task_registry,
+    parse_skill_target_spec_string,
+)
 
 
 def _save_and_report_frame(label: str, image: np.ndarray, output_dir: Path) -> None:
@@ -263,7 +283,15 @@ def _load_plan_from_args(plan_path: str | None, fga_cmd: str | None) -> BattlePl
     if plan_path:
         path = Path(plan_path)
         if path.suffix.lower() in {".fga", ".json"}:
-            return load_fga_json_file(path)
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError) as exc:
+                raise PlanParseError(f"cannot read JSON plan {path}: {exc}") from exc
+            if not isinstance(raw, dict):
+                raise PlanParseError("JSON battle plan must have an object at the top level")
+            if is_chaldea_format(raw):
+                return import_chaldea_config(raw)
+            return import_fga_config(raw)
         return load_plan_yaml(path)
     if fga_cmd is not None:
         return BattlePlan(name="cli-fga-cmd", waves=parse_fga_command(fga_cmd))
@@ -398,6 +426,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             support_policy=support_policy,
             support_templates_dir=support_templates_dir,
             skill_confirmation=args.skill_confirm,
+            enable_telemetry=not args.no_telemetry,
+            telemetry_db=Path(args.telemetry_db),
+            teapot=args.teapot,
+            max_teapots=args.max_teapots,
         ),
         controller=ctrl,
     )
@@ -407,6 +439,104 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"turns={runner.stats.turns_played} | reason={runner.stats.stop_reason or 'done'}"
     )
     return 0 if ok else 1
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    db_path = Path(args.db)
+    if not db_path.exists():
+        print(f"No telemetry database found at {db_path}")
+        return 0
+    with TelemetryStore(db_path) as store:
+        if args.session:
+            try:
+                summary = store.get_session_summary(args.session)
+            except KeyError:
+                print(f"ERROR: session {args.session!r} not found", file=sys.stderr)
+                return 1
+            s = summary.session
+            print(
+                f"Session {s.session_id} | plan={s.plan_name!r} | status={s.status} | "
+                f"runs={summary.completed_runs} (failed={summary.failed_runs}) | "
+                f"avg={summary.avg_duration_sec:.1f}s | turns={summary.total_turns} | "
+                f"teapots={summary.teapots_used}"
+            )
+            if summary.drop_totals:
+                print(f"  Drops: {summary.drop_totals} | Rates: {summary.drop_rates}")
+            if args.export_jsonl:
+                lines = store.export_session_jsonl(args.session, Path(args.export_jsonl))
+                print(f"Exported {lines} JSONL records -> {args.export_jsonl}")
+            return 0
+
+        g = store.get_global_stats()
+        print(
+            f"Global Stats ({db_path}) | sessions={g.total_sessions} | "
+            f"completed_runs={g.total_completed_runs} | avg_run={g.avg_run_duration_sec:.1f}s | "
+            f"turns={g.total_turns} | teapots={g.total_teapots_used}"
+        )
+        if g.drop_totals:
+            print(f"  Total Drops: {g.drop_totals}")
+        recent = store.list_recent_sessions(limit=args.limit)
+        for sess in recent:
+            print(
+                f"  - {sess.session_id} | {sess.plan_name!r} | {sess.status} | {sess.started_at}"
+            )
+    return 0
+
+
+def _cmd_task(args: argparse.Namespace) -> int:
+    registry = create_default_task_registry()
+    if args.task_cmd == "list":
+        for plugin in registry.list_plugins():
+            print(f"  {plugin.name:14s} [{plugin.kind.value:13s}] {plugin.description}")
+        return 0
+
+    if args.task_cmd == "plan-lottery":
+        plugin = registry.get("lottery")
+        assert isinstance(plugin, LotteryTaskPlugin)
+        res = plugin.dry_run(
+            LotteryConfig(
+                target_boxes=args.boxes,
+                reset_when_grand_prize_obtained=args.reset_on_grand_prize,
+                auto_open_gift_box=not args.no_gift_box,
+            )
+        )
+        print(f"Lottery plan OK | {res.metrics}")
+        return 0
+
+    if args.task_cmd == "plan-skills":
+        plugin = registry.get("skill_upgrade")
+        assert isinstance(plugin, SkillUpgradeTaskPlugin)
+        try:
+            targets = tuple(parse_skill_target_spec_string(spec) for spec in args.target)
+            res = plugin.dry_run(SkillUpgradeConfig(targets=targets))
+        except (ValueError, ValidationError) as exc:
+            print(f"INVALID SKILL SPEC: {exc}", file=sys.stderr)
+            return 1
+        print(f"Skill upgrade plan OK | {res.metrics}")
+        return 0
+
+    if args.task_cmd == "plan-queue":
+        path = Path(args.file)
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            config = DailyQueueConfig.model_validate(raw)
+        except (OSError, yaml.YAMLError, ValidationError) as exc:
+            print(f"INVALID QUEUE CONFIG: {exc}", file=sys.stderr)
+            return 1
+        steps = DailyQueuePlanner.plan_steps(config)
+        total_ap = sum(step.estimated_ap for step in steps)
+        print(
+            f"Daily Queue {config.name!r} | steps={len(steps)} | "
+            f"budget={config.ap_budget} | estimated_ap={total_ap}"
+        )
+        for idx, step in enumerate(steps, start=1):
+            print(
+                f"  {idx}. {step.item.name} [{step.item.kind.value}] "
+                f"runs={step.planned_runs} ap={step.estimated_ap} teapot={step.item.teapot}"
+            )
+        return 0
+
+    return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -554,6 +684,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Set if in-game skill confirmation dialog is enabled",
     )
     run.add_argument(
+        "--teapot",
+        action="store_true",
+        help="Auto-enable Starlight Teapot (星见茶壶) before entering battle",
+    )
+    run.add_argument(
+        "--max-teapots",
+        type=int,
+        default=0,
+        help="Max teapots to consume in this session (0 = unlimited)",
+    )
+    run.add_argument(
+        "--telemetry-db",
+        default="debug/telemetry.db",
+        help="SQLite telemetry database path (default: debug/telemetry.db)",
+    )
+    run.add_argument(
+        "--no-telemetry",
+        action="store_true",
+        help="Disable SQLite telemetry recording for this run",
+    )
+    run.add_argument(
         "--save-draw",
         action="store_true",
         help="Save MaaFramework recognition debug draws",
@@ -569,11 +720,45 @@ def build_parser() -> argparse.ArgumentParser:
 
     val = subparsers.add_parser(
         "validate-plan",
-        help="Parse and inspect a YAML/.fga battle plan or inline FGA command string",
+        help="Parse and inspect a YAML, FGA (.fga/.json), or Chaldea JSON battle plan",
     )
-    val.add_argument("--plan", help="Path to YAML or .fga/.json battle plan")
+    val.add_argument("--plan", help="Path to YAML, .fga, or Chaldea .json battle plan")
     val.add_argument("--fga-cmd", help="Inline FGA AutoSkill command string")
     val.set_defaults(func=_cmd_validate_plan)
+
+    stats = subparsers.add_parser(
+        "stats",
+        help="Inspect SQLite farming telemetry (runs, durations, teapots, drops)",
+    )
+    stats.add_argument("--db", default="debug/telemetry.db", help="Telemetry SQLite DB path")
+    stats.add_argument("--session", help="Inspect a specific session ID")
+    stats.add_argument("--limit", type=int, default=10, help="Max recent sessions to list")
+    stats.add_argument("--export-jsonl", help="Export --session records to a JSONL file")
+    stats.set_defaults(func=_cmd_stats)
+
+    task = subparsers.add_parser(
+        "task",
+        help="Inspect and dry-run standalone extension task plugins (lottery/skills/queue)",
+    )
+    task_sub = task.add_subparsers(dest="task_cmd", required=True)
+    task_sub.add_parser("list", help="List all registered extension task plugins")
+
+    lot = task_sub.add_parser("plan-lottery", help="Validate and preview lottery box settings")
+    lot.add_argument("--boxes", type=int, default=10, help="Target boxes to open")
+    lot.add_argument("--reset-on-grand-prize", action="store_true")
+    lot.add_argument("--no-gift-box", action="store_true")
+
+    sk = task_sub.add_parser("plan-skills", help="Preview normal + append skill upgrade steps")
+    sk.add_argument(
+        "--target",
+        action="append",
+        required=True,
+        help="Skill target spec, e.g. normal:1:1->10 or append:2:1->9",
+    )
+
+    dq = task_sub.add_parser("plan-queue", help="Validate and schedule a YAML/JSON daily queue")
+    dq.add_argument("file", help="Path to daily queue YAML or JSON file")
+    task.set_defaults(func=_cmd_task)
 
     return parser
 

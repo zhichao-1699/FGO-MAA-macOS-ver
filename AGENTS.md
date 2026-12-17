@@ -1,6 +1,6 @@
 # fgo-maa
 
-- **状态**：active（M0 / M1 实机通关，M2 / M3 开发完成且 321 项离线测试全绿，待实机剧本与智能助战验收或启动 M4）
+- **状态**：active（M0 / M1 实机通关，M2 / M3 / M4 全部开发完成且 484 项离线全绿，待 M2~M4 联合实机验收或启动 M5 本地 Web 控制台）
 - **目标**：基于 MaaFramework 面向 Apple Silicon Mac (`macOS 27.3`) + PlayCover 国服 FGO，原生重构 FGA 核心逻辑，构建支持双层扩展与本地 Web 控制台的 FGO 自动化工具，并实践规范驱动的 Antigravity + Codex 多 Agent 联合开发。
 
 ## 主控 Agent（Antigravity）工作准则（本子项目全局硬规则）
@@ -35,7 +35,8 @@
 - [x] **Milestone 1 完成**：`capture`/`crop`/`run` CLI + `assets/` 国服 720p 模板（130/130 离线矩阵全绿）+ 实机 2 把连刷外循环一次通关（`1m43s`, `4 turns`）
 - [x] **Milestone 2 完成（多 Agent 协同首战告捷）**：Codex（`gpt-6-astra medium`）完成 `M2-01`（`BattlePlan` IR + YAML/FGA 导入器）与 `M2-02`（选卡引擎 + 状态机 + 无 OCR 切面检测）；主控完成审阅合入、`vision/card_parser.py`（HSV 色环 + `weak.png`）、`agent/battle_actions.py` 3T 桥接与 `--plan`/`validate-plan` CLI（181 项测试全绿，待实机剧本验证）
 - [x] **Milestone 3 完成（多 Agent 协同再捷）**：Codex（`gpt-6-astra medium`）完成 `M3-01`（助战策略状态机 + 720p 行扫描器）与 `M3-02`（进阶出卡：从者优先/色链/Mighty/EX 链/尾卡重排/洗牌 + 动态从者追踪与减员坐标偏移）；主控完成 720p 实机模板标定（含 BGRA 透明掩码满破星标与 10 级技能）、审阅加固合入、`agent/support_actions.py`、`battle_actions.py` / `runner.py` / `fga_importer.py` / CLI 全链路集成（321 项测试全绿）
-- [ ] 待实机验收 3T 剧本与智能助战后启动 **Milestone 4**：`hooks/` 生命周期事件总线 + `engine/telemetry.py`（SQLite 掉落耗时统计）+ `chaldea_importer.py` + 星见茶壶 / 抽箱 / 礼物盒 / 技能升级插件
+- [x] **Milestone 4 完成（扩展生态与效率工具）**：Codex（`gpt-6-astra medium`）并行完成 `M4-01`（`hooks/` 生命周期事件总线 + 线程安全 SQLite `TelemetryStore` + JSONL 导出）与 `M4-02`（`chaldea_importer.py` + `tasks/` 注册表与抽箱/礼物盒 OCR 筛选/普通+附加技能升级/每日队列 4 套状态机）；主控完成实机星见茶壶模板（`teapot_off.png`）与 `TeapotHook`（含配额用尽自动关回）、Runner 事件总线整合与 `stats`/`task` CLI（484 项测试全绿）
+- [ ] 待实机联合验收 M2~M4（3T 剧本 + 智能助战 + 星见茶壶 + Telemetry 统计）后启动 **Milestone 5（本地 Web 控制台）**：FastAPI + WebSocket 后端 + 现代前端 UI
 
 ## 延伸记录（按需查阅）
 - `notes/handoff.md`：**跨会话无缝交接快照**（当前基线、本机实机备忘、Codex 派单标准配方与 M2 实机验收 / M3 接续入口）

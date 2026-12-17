@@ -34,6 +34,15 @@ from fgo_maa.controllers import (
 )
 from fgo_maa.domain.plan import BattlePlan
 from fgo_maa.domain.support_policy import SupportClass, SupportPolicy, SupportSelectionMode
+from fgo_maa.engine.telemetry import TelemetryStore
+from fgo_maa.hooks import (
+    HookBus,
+    HookEvent,
+    HookEventType,
+    LifecycleHook,
+    TeapotHook,
+    TelemetryHook,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +81,11 @@ class RunnerConfig:
     support_templates_dir: Path | None = None
     skill_confirmation: bool = False
     battle_action_delay_sec: float = 0.35
+    enable_telemetry: bool = False
+    telemetry_db: Path = Path("debug/telemetry.db")
+    teapot: bool = False
+    max_teapots: int = 0
+    extra_hooks: tuple[LifecycleHook, ...] = ()
     extra_override: dict[str, Any] = field(default_factory=dict)
 
 
@@ -199,18 +213,72 @@ class _M1TempPickCardsAction(CustomAction):
         return CustomAction.RunResult(success=True)
 
 
+class _M4PartyStartAction(CustomAction):
+    """Ensure Starlight Teapot toggle state before tapping Start Quest on Party screen."""
+
+    def __init__(
+        self,
+        teapot_hook: TeapotHook,
+        hook_bus: HookBus,
+        session_id_getter,
+        run_index_getter,
+    ) -> None:
+        super().__init__()
+        self._teapot = teapot_hook
+        self._hook_bus = hook_bus
+        self._session_id_getter = session_id_getter
+        self._run_index_getter = run_index_getter
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        ctrl = context.tasker.controller
+        teapot_armed = False
+        if ctrl.post_screencap().wait().succeeded and ctrl.cached_image is not None:
+
+            def _click(x: int, y: int) -> bool:
+                ok = bool(ctrl.post_click(x, y).wait().succeeded)
+                if ok:
+                    time.sleep(0.35)
+                return ok
+
+            teapot_armed = self._teapot.ensure_teapot_state(ctrl.cached_image, click_fn=_click)
+
+        self._hook_bus.emit(
+            HookEvent(
+                event_type=HookEventType.PARTY_ENTERED,
+                session_id=self._session_id_getter(),
+                run_index=self._run_index_getter(),
+                payload={"teapot_used": teapot_armed},
+            )
+        )
+        box = argv.box
+        cx = int(box[0] + box[2] // 2)
+        cy = int(box[1] + box[3] // 2)
+        ok = ctrl.post_click(cx, cy).wait().succeeded
+        return CustomAction.RunResult(success=bool(ok))
+
+
 class _M1RepeatQuotaAction(CustomAction):
     """Tracks completed runs on Repeat screen; clicks Repeat if under quota, else stops."""
 
-    def __init__(self, stats: RunStats, max_runs: int, on_new_run=None) -> None:
+    def __init__(
+        self,
+        stats: RunStats,
+        max_runs: int,
+        on_new_run=None,
+        on_run_completed=None,
+    ) -> None:
         super().__init__()
         self._stats = stats
         self._max_runs = max_runs
         self._on_new_run = on_new_run
+        self._on_run_completed = on_run_completed
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         self._stats.completed_runs += 1
-        if self._max_runs > 0 and self._stats.completed_runs >= self._max_runs:
+        will_continue = self._max_runs <= 0 or self._stats.completed_runs < self._max_runs
+        if self._on_run_completed is not None:
+            self._on_run_completed(self._stats.completed_runs, will_continue)
+        if not will_continue:
             self._stats.stop_reason = (
                 f"Reached max_runs ({self._stats.completed_runs}/{self._max_runs})"
             )
@@ -252,6 +320,13 @@ class FgoRunner:
         self.stats = RunStats()
         self.battle_session: BattleSession | None = None
         self.support_session: SupportSession | None = None
+        self.hook_bus = HookBus()
+        self.telemetry_store: TelemetryStore | None = None
+        self.telemetry_hook: TelemetryHook | None = None
+        self.teapot_hook: TeapotHook | None = None
+        self._active_session_id = ""
+        self._current_run_index = 1
+        self._run_turns_before = 0
 
         config.log_dir.mkdir(parents=True, exist_ok=True)
         Tasker.set_log_dir(config.log_dir)
@@ -259,6 +334,7 @@ class FgoRunner:
         Tasker.set_save_on_error(config.save_on_error)
         Tasker.set_debug_mode(config.debug_mode)
 
+        self._setup_hooks()
         self.resource = load_resource_stack(config.resource_dirs)
         self._register_builtin_customs()
 
@@ -266,11 +342,66 @@ class FgoRunner:
         if not self.tasker.bind(self.resource, controller):
             raise RuntimeError("Failed to bind Resource/Controller to MaaFramework Tasker")
 
+    def _setup_hooks(self) -> None:
+        if self.config.enable_telemetry:
+            self.telemetry_store = TelemetryStore(self.config.telemetry_db)
+            self.telemetry_hook = TelemetryHook(self.telemetry_store)
+            self.hook_bus.register(self.telemetry_hook)
+
+        plan_teapot = bool(
+            self.config.plan is not None and self.config.plan.extensions.get("teapot", False)
+        )
+        if self.config.teapot or plan_teapot:
+            self.teapot_hook = TeapotHook.from_outer_dir(
+                _find_image_subdir(self.config.resource_dirs, "outer"),
+                enabled=True,
+                max_teapots=self.config.max_teapots,
+            )
+            self.hook_bus.register(self.teapot_hook)
+
+        for hook in self.config.extra_hooks:
+            self.hook_bus.register(hook, replace=True)
+
     def _increment_turn(self) -> None:
         self.stats.turns_played += 1
+        self.hook_bus.emit(
+            HookEvent(
+                event_type=HookEventType.TURN_COMPLETED,
+                session_id=self._active_session_id,
+                run_index=self._current_run_index,
+                turn_index=self.stats.turns_played - self._run_turns_before,
+            )
+        )
+
+    def _handle_run_completed(self, run_index: int, will_continue: bool) -> None:
+        run_turns = self.stats.turns_played - self._run_turns_before
+        self._run_turns_before = self.stats.turns_played
+        teapot_used = self.teapot_hook.current_run_armed if self.teapot_hook is not None else False
+        self.hook_bus.emit(
+            HookEvent(
+                event_type=HookEventType.RUN_COMPLETED,
+                session_id=self._active_session_id,
+                run_index=run_index,
+                payload={"turns": run_turns, "teapot_used": teapot_used},
+            )
+        )
+        if will_continue:
+            self._current_run_index = run_index + 1
+            self.hook_bus.emit(
+                HookEvent(
+                    event_type=HookEventType.RUN_START,
+                    session_id=self._active_session_id,
+                    run_index=self._current_run_index,
+                )
+            )
 
     def _set_stop_reason(self, reason: str) -> None:
         self.stats.stop_reason = reason
+
+    def close(self) -> None:
+        if self.telemetry_store is not None:
+            self.telemetry_store.close()
+            self.telemetry_store = None
 
     def _register_builtin_customs(self) -> None:
         self.resource.register_custom_action(
@@ -314,6 +445,17 @@ class FgoRunner:
                 ),
             )
 
+        if self.teapot_hook is not None:
+            self.resource.register_custom_action(
+                "FgoM4PartyStart",
+                _M4PartyStartAction(
+                    self.teapot_hook,
+                    self.hook_bus,
+                    session_id_getter=lambda: self._active_session_id,
+                    run_index_getter=lambda: self._current_run_index,
+                ),
+            )
+
         self.resource.register_custom_action(
             "FgoM1RepeatOrStop",
             _M1RepeatQuotaAction(
@@ -324,6 +466,7 @@ class FgoRunner:
                     if self.battle_session is not None
                     else None
                 ),
+                on_run_completed=self._handle_run_completed,
             ),
         )
 
@@ -338,6 +481,13 @@ class FgoRunner:
                 "action": {
                     "type": "Custom",
                     "param": {"custom_action": "FgoM3SupportSelect"},
+                }
+            }
+        if self.teapot_hook is not None:
+            merged_override["Party_StartQuest"] = {
+                "action": {
+                    "type": "Custom",
+                    "param": {"custom_action": "FgoM4PartyStart"},
                 }
             }
         if self.battle_session is not None:
@@ -365,5 +515,43 @@ class FgoRunner:
                 else:
                     merged_override[node_name] = patch
 
-        job = self.tasker.post_task(entry, merged_override or None).wait()
-        return bool(job.succeeded)
+        self._current_run_index = 1
+        self._run_turns_before = self.stats.turns_played
+        self.hook_bus.emit(
+            HookEvent(
+                event_type=HookEventType.SESSION_START,
+                payload={
+                    "plan_name": self.config.plan.name if self.config.plan else "m1-basic",
+                    "server": "cn",
+                    "controller_mode": "hybrid",
+                },
+            )
+        )
+        if self.telemetry_hook is not None and self.telemetry_hook.active_session_id:
+            self._active_session_id = self.telemetry_hook.active_session_id
+        self.hook_bus.emit(
+            HookEvent(
+                event_type=HookEventType.RUN_START,
+                session_id=self._active_session_id,
+                run_index=self._current_run_index,
+            )
+        )
+
+        ok = False
+        try:
+            job = self.tasker.post_task(entry, merged_override or None).wait()
+            ok = bool(job.succeeded)
+            return ok
+        finally:
+            self.hook_bus.emit(
+                HookEvent(
+                    event_type=HookEventType.SESSION_END,
+                    session_id=self._active_session_id,
+                    run_index=self.stats.completed_runs,
+                    payload={
+                        "status": "completed" if ok else "failed",
+                        "stop_reason": self.stats.stop_reason or ("done" if ok else "task_failed"),
+                    },
+                )
+            )
+            self.close()

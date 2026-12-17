@@ -8,6 +8,7 @@ from fgo_maa.hooks.events import (
     HookEventType,
     LifecycleHook,
 )
+from fgo_maa.hooks.teapot import TeapotCoords720p, TeapotHook, detect_teapot_is_off
 
 __all__ = [
     "HookBus",
@@ -17,5 +18,8 @@ __all__ = [
     "LifecycleHook",
     "NotificationMessage",
     "NotifierHook",
+    "TeapotCoords720p",
+    "TeapotHook",
     "TelemetryHook",
+    "detect_teapot_is_off",
 ]
