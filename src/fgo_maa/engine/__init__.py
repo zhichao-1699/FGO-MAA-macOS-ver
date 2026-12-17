@@ -9,8 +9,22 @@ from fgo_maa.engine.runner import (
     default_resource_dirs,
     load_resource_stack,
 )
+from fgo_maa.engine.telemetry import (
+    DropItemRecord,
+    GlobalStats,
+    RunRecord,
+    SessionRecord,
+    SessionSummary,
+    TelemetryStore,
+)
 
 __all__ = [
+    "DropItemRecord",
+    "GlobalStats",
+    "RunRecord",
+    "SessionRecord",
+    "SessionSummary",
+    "TelemetryStore",
     "FgoRunner",
     "RunStats",
     "RunnerConfig",
