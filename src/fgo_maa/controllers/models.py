@@ -147,8 +147,9 @@ def analyze_frame(image: np.ndarray) -> FrameReport:
     is_16_9 = abs(aspect_ratio - ASPECT_16_9) <= ASPECT_TOLERANCE
     mean_brightness = float(np.mean(image))
     std_dev = float(np.std(image))
-    # Solid grey/black/white failure frames on macOS 27 typically have near-zero std_dev.
-    is_suspicious_blank = std_dev < 1.5
+    # Solid grey/black/white failure frames on macOS 27 (even with rounded corners)
+    # exhibit very low std_dev (~2.8 observed on PlayTools SCRN).
+    is_suspicious_blank = std_dev < 5.0
     return FrameReport(
         width=width,
         height=height,

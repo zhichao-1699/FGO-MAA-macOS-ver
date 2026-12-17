@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import sys
 from typing import Any
 
 import numpy as np
@@ -23,10 +25,30 @@ from fgo_maa.controllers.models import (
 from fgo_maa.controllers.playtools import PlayToolsClient, PlayToolsError
 
 logger = logging.getLogger(__name__)
+_CG_INITIALIZED = False
+
+
+def ensure_macos_coregraphics_init() -> None:
+    """Initialize CoreGraphics WindowServer connection on the calling thread.
+
+    Prevents `Assertion failed: (did_initialize), function CGS_REQUIRE_INIT`
+    when MaaFramework invokes ScreenCaptureKit from a background worker thread
+    inside a headless Python CLI process.
+    """
+    global _CG_INITIALIZED
+    if _CG_INITIALIZED or sys.platform != "darwin":
+        return
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID()
+        _CG_INITIALIZED = True
+    except OSError as exc:
+        logger.warning("Failed to initialize CoreGraphics: %s", exc)
 
 
 def discover_playcover_windows() -> list[DiscoveredTarget]:
     """List visible desktop windows via MaaToolkit and parse PlayTools addresses."""
+    ensure_macos_coregraphics_init()
     windows = Toolkit.find_desktop_windows()
     targets: list[DiscoveredTarget] = []
     for win in windows:
@@ -223,6 +245,7 @@ def create_controller(
     if mode is ControllerMode.MACOS:
         if window_id is None:
             raise ValueError("macos mode requires window_id")
+        ensure_macos_coregraphics_init()
         return MacOSController(
             window_id=window_id,
             screencap_method=MaaMacOSScreencapMethodEnum.ScreenCaptureKit,
@@ -232,6 +255,7 @@ def create_controller(
     if mode is ControllerMode.HYBRID:
         if window_id is None or not playtools_address:
             raise ValueError("hybrid mode requires both window_id and playtools_address")
+        ensure_macos_coregraphics_init()
         return HybridPlayCoverController(
             window_id=window_id,
             playtools_address=playtools_address,

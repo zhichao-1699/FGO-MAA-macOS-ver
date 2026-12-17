@@ -10,16 +10,16 @@
 - **交回必验**：Codex 交回后，主控必须亲自**通读 `git diff` 并自己跑测试验证**，核实无误后才合入。
 
 ## 本机工具链与环境
-- 目标平台：`arm64` macOS 27.3 + `/Applications/PlayCover.app`（`4.0.0.maa`）+ 国服 FGO（16:9 / 720p 基准，M0 实机核验）
+- 目标平台：`arm64` macOS 27.3 + `/Applications/PlayCover.app`（`4.0.0.maa`）+ 国服 FGO（`com.bilibili.fatego`，`1280×720` 16:9 / 2x Retina `2560×1440`，`PlayTools v4`，28pt 标题栏）
 - 本机 Codex：`/opt/homebrew/bin/codex`（`0.154.0`），走 `codex exec --worktree --ephemeral` 派单（不污染 Codex App 历史；`codex mcp-server` 已在 0.149+ 上游移除）
 - **Codex 固定档位**：`-m gpt-6-astra -c model_reasoning_effort=medium`（实测可用，严禁擅自升降档）
 - Git 仓库：独立仓库，远程 `origin` 为 `git@github.com:zhichao-1699/FGO-automation-from-MAA-framework.git`
 - Python 环境：`uv`（`0.13.17`）+ Python 3.12.16 + `maafw==6.0.0`（`.venv` 已建）
-- 运行：`.venv/bin/fgo-maa probe --address localhost:<port>`（或 `uv run fgo-maa ...`）
+- 运行：`.venv/bin/fgo-maa probe --mode all`（自动发现 FGO 窗口与 `localhost:<port>`）
 - 测试与检查：`.venv/bin/pytest` && `.venv/bin/ruff check src tests`
 
 ## 架构硬约束
-- **控制层三通道**：保留 `hybrid`（`CustomController`：ScreenCaptureKit 截屏 + MaaTools TCP 触控，针对 macOS 27.3）、`playcover`（纯 MaaTools）、`macos`（纯 ScreenCaptureKit+系统输入），M0 实机定默认。
+- **控制层三通道**：实测 macOS 27.3 默认锁定 **`hybrid`**（ScreenCaptureKit 截屏按 `RECT` 裁 28pt 标题栏 + MaaTools v4 6 字节 `TUCH` 后台触控，主线程须先调 `CGMainDisplayID()`）；保留 `playcover` 与 `macos` 可随时切换。
 - **严格分层**：声明式 Pipeline V2（含 `[JumpBack]`）管页面流转；`src/fgo_maa/domain/` **零 `maa` 依赖**、100% 离线可测；`agent/` 做薄桥接；剧本统一走 `BattlePlan` IR + 可插拔导入器（YAML / FGA / Chaldea）。
 - **双层扩展**：独立功能放 `tasks/`；战斗横切逻辑（茶壶、掉落耗时统计、通知）放 `hooks/`，禁止侵入核心战斗循环。
 - **离线 TDD 优先**：新界面先采 720p PNG 夹具进 `tests/fixtures/`，先离线回归再连实机。
@@ -31,7 +31,8 @@
 - [x] 子项目建档、三仓库浅克隆（`refs/`）、底层管线探测与 `/grill-me` 架构定稿
 - [x] 安装并冒烟验证本机 `/opt/homebrew/bin/codex`（`0.154.0`，固定档位 `gpt-6-astra` + `medium`）
 - [x] 完成本地 Git 初始化、`.gitignore` 与 GitHub 远程仓库联通
-- [ ] 待用户拍板后启动 **Milestone 0**（装 `uv` + 初始化 Python 3.12 工程 + macOS 27.3 三通道 PlayCover 冒烟）
+- [x] **Milestone 0 完成**：`uv` + Python 3.12 + `maafw 6.0.0` 就绪，实机跑通 `HybridPlayCoverController` 截屏（`1280×720`）与后台触控
+- [ ] 待启动 **Milestone 1**：720p 截图采集命令 + 战斗外声明式闭环（选关→吃苹果→选首位助战→平 A→结算→继续出击）
 
 ## 延伸记录（按需查阅）
 - `notes/plan.md`：定稿架构蓝图、三仓库探测细节、M0~M5 路线图与多 Agent 协作 SOP
