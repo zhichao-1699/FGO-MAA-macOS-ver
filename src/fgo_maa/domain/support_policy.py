@@ -2,7 +2,7 @@
 
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class SupportSelectionMode(StrEnum):
@@ -54,6 +54,12 @@ class GrandBondCeEffect(StrEnum):
     NP_50 = "np_50"
 
 
+class MlbFilterMode(StrEnum):
+    ANY = "any"
+    MLB_ONLY = "mlb_only"
+    NON_MLB_ONLY = "non_mlb_only"
+
+
 class SupportPolicy(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -63,6 +69,12 @@ class SupportPolicy(BaseModel):
     servants: tuple[str, ...] = ()
     craft_essences: tuple[str, ...] = ()
     mlb_only: bool = False
+    mlb_mode: MlbFilterMode = MlbFilterMode.ANY
+    servant_names: tuple[str, ...] = ()
+    ascension_portraits: tuple[str, ...] = ()
+    min_class_score: int = Field(default=0, ge=0, le=999)
+    min_append_levels: tuple[int, int, int, int, int] = (0,) * 5
+
     friends_only: bool = False
     skill_max: tuple[bool, bool, bool] = (False, False, False)
     swipes_per_update: int = Field(default=6, ge=0, le=30)
@@ -76,6 +88,17 @@ class SupportPolicy(BaseModel):
     grand_bond_ce_effect: GrandBondCeEffect = GrandBondCeEffect.IGNORE
     require_both_normal_and_reward_ce: bool = False
 
+    @model_validator(mode="after")
+    def synchronize_mlb(self):
+        if self.mlb_only and self.mlb_mode == MlbFilterMode.NON_MLB_ONLY:
+            raise ValueError("mlb_only conflicts with non_mlb_only")
+        if self.mlb_only or self.mlb_mode == MlbFilterMode.MLB_ONLY:
+            object.__setattr__(self, "mlb_mode", MlbFilterMode.MLB_ONLY)
+            object.__setattr__(self, "mlb_only", True)
+        if any(not 0 <= level <= 10 for level in self.min_append_levels):
+            raise ValueError("min_append_levels must be in 0..10")
+        return self
+
 
 class SupportRowCandidate(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -85,6 +108,10 @@ class SupportRowCandidate(BaseModel):
     row_box: tuple[int, int, int, int]
     matched_servant: str | None = None
     servant_score: float = 0.0
+    servant_name: str = ""
+    class_score: int | None = Field(default=None, ge=0, le=999)
+    append_levels: tuple[int, int, int, int, int] | None = None
+
     matched_ce: str | None = None
     ce_score: float = 0.0
     is_mlb: bool = False
@@ -121,6 +148,41 @@ class SupportDecision(BaseModel):
 
 def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> bool:
     """Return True if a scanned support row satisfies every requirement in `policy`."""
+
+    def normalize(text: str) -> str:
+        return "".join(c for c in text.casefold() if c.isalnum())
+
+    if policy.servant_names and not any(
+        normalize(query) and normalize(query) in normalize(row.servant_name)
+        for query in policy.servant_names
+    ):
+        return False
+    if policy.ascension_portraits and row.matched_servant not in policy.ascension_portraits:
+        return False
+    if policy.min_class_score and (
+        row.class_score is None or row.class_score < policy.min_class_score
+    ):
+        return False
+    if any(
+        required > actual
+        for required, actual in zip(
+            policy.min_append_levels, row.append_levels or (0,) * 5, strict=True
+        )
+    ):
+        return False
+    if policy.mlb_mode == MlbFilterMode.NON_MLB_ONLY:
+        active = [(row.matched_ce, row.is_mlb)]
+        if row.is_grand:
+            active.extend(
+                (
+                    (row.grand_normal_ce, row.grand_normal_mlb),
+                    (row.grand_reward_ce, row.grand_reward_mlb),
+                )
+            )
+        if any(
+            mlb for ce, mlb in active if not policy.craft_essences or ce in policy.craft_essences
+        ):
+            return False
     if (
         (policy.friends_only and not row.is_friend)
         or (policy.servants and row.matched_servant not in policy.servants)

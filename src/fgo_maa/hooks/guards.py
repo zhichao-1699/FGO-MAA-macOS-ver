@@ -1,5 +1,6 @@
 """Offline bond/drop stop guards and screenshot-based stagnation detection."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,8 +11,12 @@ from pydantic import BaseModel, Field, field_validator
 
 from fgo_maa.engine.telemetry import DropItemRecord
 from fgo_maa.hooks.events import HookEvent, HookEventType
+from fgo_maa.vision.ocr import OcrEngine
 
 BOND_SLOT_CENTERS_X_720P: tuple[int, ...] = (192, 416, 640, 864, 1088)
+BOND_GEM_ROW2_Y_RANGE_720P = (460, 479)
+BOND_GEM_X_OFFSETS_720P = (-64, -32, 0, 32, 64)
+BOND_NEXT_EXP_Y_RANGE_720P = (520, 565)
 BOND_TEXT_Y_RANGE_720P: tuple[int, int] = (480, 545)
 BOND_SLOT_HALF_WIDTH_720P: int = 105
 DROPS_SEARCH_ROI_720P: tuple[int, int, int, int] = (115, 75, 1050, 410)
@@ -36,6 +41,8 @@ def _match(image: np.ndarray, template: np.ndarray) -> np.ndarray | None:
 
 class BondGuardConfig(BaseModel, frozen=True):
     enabled: bool = True
+    stop_on_bond_9: bool = False
+    bond_9_min_next_exp: int = Field(default=180_000, ge=0)
     ignore_slots: tuple[int, ...] = ()
     match_threshold: float = Field(default=0.78, ge=0.1, le=1.0)
 
@@ -68,27 +75,81 @@ def detect_max_bond_slots(
     return tuple(slots)
 
 
+def detect_bond_9_slots(
+    frame_bgr: np.ndarray,
+    *,
+    ocr_engine: OcrEngine | None = None,
+    min_next_exp: int = 180_000,
+) -> tuple[int, ...]:
+    """Require completed gem 9 and an unfilled gem 10; OCR rejects near-full 8→9."""
+    _validate_frame(frame_bgr)
+    if frame_bgr.shape[0] < 565 or frame_bgr.shape[1] < 1200:
+        raise ValueError("Bond-9 detection requires an image at least 1200x565")
+    if min_next_exp < 0:
+        raise ValueError("min_next_exp must be nonnegative")
+    y1, y2 = BOND_GEM_ROW2_Y_RANGE_720P
+    hsv = cv2.cvtColor(frame_bgr[y1:y2], cv2.COLOR_BGR2HSV)
+    lit = (hsv[:, :, 1] >= 75) & (hsv[:, :, 2] >= 165)
+    boxes = ocr_engine.recognize(frame_bgr) if ocr_engine is not None else ()
+    slots = []
+    for slot, cx in enumerate(BOND_SLOT_CENTERS_X_720P, 1):
+        fractions = [
+            float(lit[:, cx + dx - 9 : cx + dx + 10].mean()) for dx in BOND_GEM_X_OFFSETS_720P
+        ]
+        if (
+            min(fractions[:3]) < 0.50
+            or fractions[4] >= 0.35
+            or fractions[3] < 0.60
+            or float(lit[:, cx + 33 : cx + 43].mean()) < 0.55
+        ):
+            continue
+        slot_boxes = sorted(
+            (
+                box
+                for box in boxes
+                if abs(box.x + box.w / 2 - cx) <= BOND_SLOT_HALF_WIDTH_720P
+                and BOND_NEXT_EXP_Y_RANGE_720P[0] <= box.y <= BOND_NEXT_EXP_Y_RANGE_720P[1]
+            ),
+            key=lambda b: (b.y, b.x),
+        )
+        text = " ".join(box.text for box in slot_boxes)
+        next_exp = re.search(r"NEXT\s*[:：]?\s*([0-9][0-9,，]*)", text, re.IGNORECASE)
+        if next_exp and int(next_exp[1].replace(",", "").replace("，", "")) < min_next_exp:
+            continue
+        slots.append(slot)
+    return tuple(slots)
+
+
 class BondGuardHook:
     def __init__(
         self,
         config: BondGuardConfig,
         *,
         bond_max_template: np.ndarray | None = None,
+        ocr_engine: OcrEngine | None = None,
         name: str = "bond_guard",
     ) -> None:
         self.config = config
         self.enabled = config.enabled
         self.name = name
         self.bond_max_template = bond_max_template
+        self.ocr_engine = ocr_engine
+        self.triggered_bond_9_slots: tuple[int, ...] = ()
         self.stop_requested = False
         self.stop_reason = ""
         self.triggered_slots: tuple[int, ...] = ()
 
     @classmethod
-    def from_outer_dir(cls, outer_dir: Path | None, config: BondGuardConfig) -> "BondGuardHook":
+    def from_outer_dir(
+        cls,
+        outer_dir: Path | None,
+        config: BondGuardConfig,
+        *,
+        ocr_engine: OcrEngine | None = None,
+    ) -> "BondGuardHook":
         path = outer_dir / "bond_max.png" if outer_dir is not None else None
         template = cv2.imread(str(path)) if path is not None and path.is_file() else None
-        return cls(config, bond_max_template=template)
+        return cls(config, bond_max_template=template, ocr_engine=ocr_engine)
 
     def inspect_bond_frame(self, frame_bgr: np.ndarray) -> tuple[int, ...]:
         if not self.enabled:
@@ -102,17 +163,37 @@ class BondGuardHook:
             )
             if slot not in self.config.ignore_slots
         )
-        if slots:
+        bond_9_slots = (
+            tuple(
+                slot
+                for slot in detect_bond_9_slots(
+                    frame_bgr,
+                    ocr_engine=self.ocr_engine,
+                    min_next_exp=self.config.bond_9_min_next_exp,
+                )
+                if slot not in self.config.ignore_slots
+            )
+            if self.config.stop_on_bond_9
+            else ()
+        )
+        if slots or bond_9_slots:
             self.stop_requested = True
             self.triggered_slots = slots
-            self.stop_reason = f"Maximum bond reached in slots: {slots}"
-        return slots
+            self.triggered_bond_9_slots = bond_9_slots
+            reasons = []
+            if slots:
+                reasons.append(f"Maximum bond reached in slots: {slots}")
+            if bond_9_slots:
+                reasons.append(f"Bond-9 reached in slots: {bond_9_slots}")
+            self.stop_reason = "; ".join(reasons)
+        return tuple(sorted(set(slots + bond_9_slots)))
 
     def on_event(self, event: HookEvent) -> None:
         if event.event_type == HookEventType.SESSION_START:
             self.stop_requested = False
             self.stop_reason = ""
             self.triggered_slots = ()
+            self.triggered_bond_9_slots = ()
         frame = event.payload.get("bond_frame")
         if isinstance(frame, np.ndarray):
             self.inspect_bond_frame(frame)
