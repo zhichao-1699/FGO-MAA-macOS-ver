@@ -101,6 +101,10 @@ class GameDataCatalog:
 
         return cls.from_bbchannel_dicts(read(servant_path), read(master_path))
 
+    def get_by_sn(self, sn: str) -> ServantMetadata | None:
+        """Look up an exact servant serial number without name/alias ambiguity."""
+        return next((item for item in self.servants if item.sn == sn and sn), None)
+
     def find_servant(self, query: str) -> ServantMetadata | None:
         query = _normalize(query)
         if not query:

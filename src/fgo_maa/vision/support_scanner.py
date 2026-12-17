@@ -1,5 +1,6 @@
 """Template-based support list analysis, independent of controllers."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ from fgo_maa.domain.support_policy import (
     SupportRowCandidate,
     SupportScreenSnapshot,
 )
+from fgo_maa.vision.ocr import OcrBox, OcrEngine
 
 
 class SupportLayout720p:
@@ -129,6 +131,96 @@ def match_template_score(
     return float(np.clip(finite.max(), 0.0, 1.0)) if finite.size else 0.0
 
 
+def detect_mlb_star(
+    region_bgr: np.ndarray,
+    mlb_template: TemplateWithMask | np.ndarray | None,
+    *,
+    threshold: float = 0.75,
+) -> tuple[bool, float]:
+    """Match the star, with a compact bright core/gold rim fallback for flicker."""
+    template_image = (
+        mlb_template.image if isinstance(mlb_template, TemplateWithMask) else mlb_template
+    )
+    # Constant templates produce undefined normalized correlation in OpenCV.
+    textured = (
+        template_image is not None
+        and template_image.size
+        and np.any(np.var(template_image.astype(np.float32), axis=(0, 1)) > 0)
+    )
+    score = match_template_score(region_bgr, mlb_template) if textured else 0.0
+    if score >= threshold:
+        return True, score
+    if not region_bgr.size:
+        return False, score
+    hsv = cv2.cvtColor(region_bgr, cv2.COLOR_BGR2HSV)
+    hue, saturation, value = cv2.split(hsv)
+    gold = (hue >= 14) & (hue <= 42) & (saturation >= 75) & (value >= 165)
+    bright = value >= 220
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(
+        (gold | bright).astype(np.uint8), connectivity=8
+    )
+    height, width = value.shape
+    for index in range(1, count):
+        x, y, w, h, area = stats[index]
+        cx, cy = centers[index]
+        if not (
+            4 <= w <= width * 0.8
+            and 4 <= h <= height * 0.8
+            and 0.4 <= w / h <= 2.5
+            and 8 <= area <= width * height * 0.5
+            and 0.15 * width <= cx <= 0.85 * width
+            and 0.15 * height <= cy <= 0.85 * height
+        ):
+            continue
+        component = labels == index
+        core = bright & component
+        rim = gold & component
+        if np.count_nonzero(core) >= 3 and np.count_nonzero(rim) >= 5:
+            # A star/diamond tapers at its top and bottom, unlike a card rectangle.
+            widths = np.count_nonzero(component[y : y + h, x : x + w], axis=1)
+            if min(widths[0], widths[-1]) < widths.max() * 0.8:
+                return True, score
+    return False, score
+
+
+def _row_ocr_fields(boxes: tuple[OcrBox, ...], anchor_y: int) -> dict:
+    fields = {}
+    names = []
+    append = [0] * 5
+    append_seen = False
+    for box in sorted(boxes, key=lambda b: (b.y, b.x)):
+        dy = box.y - anchor_y
+        level = re.search(r"(?:等级|Lv\.?)\s*(\d+)", box.text, re.IGNORECASE)
+        if 50 <= box.x <= 230 and -25 <= dy <= 35 and level:
+            value = int(level[1])
+            if 1 <= value <= 120:
+                fields["servant_level"] = value
+        if 310 <= box.x <= 760:
+            if 95 <= dy <= 145 and level:
+                value = int(level[1])
+                if 1 <= value <= 5:
+                    fields["np_level"] = value
+            elif 55 <= dy <= 105:
+                name = box.text.replace("从者", "").strip(" :：")
+                if name:
+                    names.append(name)
+        if 990 <= box.x <= 1095 and 100 <= dy <= 165:
+            score = re.search(r"\+?(\d+)", box.text)
+            if score and 0 <= int(score[1]) <= 999:
+                fields["class_score"] = int(score[1])
+        if 815 <= box.x <= 1055 and 35 <= dy <= 100:
+            level = re.fullmatch(r"\s*(?:Lv\.?\s*)?(10|[1-9])\s*", box.text, re.IGNORECASE)
+            if level:
+                append[min(4, (box.x - 815) // 48)] = int(level[1])
+                append_seen = True
+    if names:
+        fields["servant_name"] = " ".join(names)
+    if append_seen:
+        fields["append_levels"] = tuple(append)
+        fields["append_skills_maxed"] = tuple(level == 10 for level in append)
+    return fields
+
+
 def _validate_frame(frame: np.ndarray) -> None:
     if frame.ndim != 3 or frame.shape[2] != 3 or not frame.size:
         raise ValueError("frame must be a nonempty three-channel image")
@@ -214,6 +306,7 @@ class SupportScreenScanner:
     def __init__(
         self,
         *,
+        ocr_engine: OcrEngine | None = None,
         confirm_template: TemplateWithMask | None = None,
         friend_template: TemplateWithMask | None = None,
         mlb_template: TemplateWithMask | None = None,
@@ -233,6 +326,7 @@ class SupportScreenScanner:
     ) -> None:
         if friend_lock_crop_left < 0:
             raise ValueError("friend_lock_crop_left must be nonnegative")
+        self.ocr_engine = ocr_engine
         self.grand_indicator_template = grand_indicator_template
         self.grand_bond_np_template = grand_bond_np_template
         self.grand_bond_default_template = grand_bond_default_template
@@ -294,6 +388,7 @@ class SupportScreenScanner:
         servant_templates: Mapping[str, TemplateWithMask | np.ndarray] | None = None,
         ce_templates: Mapping[str, TemplateWithMask | np.ndarray] | None = None,
         no_supports_found: bool = False,
+        enable_ocr: bool = False,
     ) -> SupportScreenSnapshot:
         _validate_frame(frame_bgr)
         if frame_bgr.shape[0] < 700 or frame_bgr.shape[1] < 1260:
@@ -305,6 +400,11 @@ class SupportScreenScanner:
             else find_row_anchors(
                 frame_bgr, self.confirm_template, threshold=self.confirm_threshold
             )
+        )
+        boxes = (
+            self.ocr_engine.recognize(frame_bgr)
+            if enable_ocr and self.ocr_engine is not None
+            else ()
         )
         candidates = []
         layout = SupportLayout720p
@@ -360,14 +460,11 @@ class SupportScreenScanner:
                         ce_templates,
                         self.ce_threshold,
                     )
-                    grand_mlbs[ce_index] = detected(
+                    grand_mlbs[ce_index] = detect_mlb_star(
+                        region(layout.GRAND_MLB_X, layout.GRAND_MLB_W, start, end),
                         self.mlb_template,
-                        self.mlb_threshold,
-                        layout.GRAND_MLB_X,
-                        layout.GRAND_MLB_W,
-                        start,
-                        end,
-                    )
+                        threshold=self.mlb_threshold,
+                    )[0]
                 effect, _ = self._best_match(
                     region(
                         layout.GRAND_BOND_EFFECT_X,
@@ -408,14 +505,17 @@ class SupportScreenScanner:
                     servant_score=servant_score,
                     matched_ce=ce,
                     ce_score=ce_score,
-                    is_mlb=detected(
+                    is_mlb=detect_mlb_star(
+                        region(
+                            layout.MLB_STAR_X,
+                            layout.MLB_STAR_W,
+                            layout.MLB_DY_START,
+                            layout.MLB_DY_END,
+                        ),
                         self.mlb_template,
-                        self.mlb_threshold,
-                        layout.MLB_STAR_X,
-                        layout.MLB_STAR_W,
-                        layout.MLB_DY_START,
-                        layout.MLB_DY_END,
-                    ),
+                        threshold=self.mlb_threshold,
+                    )[0],
+                    **_row_ocr_fields(boxes, anchor.y),
                     is_friend=detected(
                         self.friend_template,
                         self.friend_threshold,
