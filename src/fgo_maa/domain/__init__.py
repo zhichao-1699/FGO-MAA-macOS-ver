@@ -2,11 +2,17 @@
 
 from .battle_state import BattleState, TurnContext
 from .card_planner import (
+    DEFAULT_CHAIN_PRIORITY,
+    AdvancedCardOptions,
+    BraveChainMode,
     CardSelectionPlan,
+    ChainType,
     CommandCardSlot,
     PlannedPick,
+    ShuffleMode,
     plan_command_cards,
     rank_command_cards,
+    should_shuffle_cards,
 )
 from .plan import (
     DEFAULT_CARD_PRIORITY,
@@ -28,6 +34,7 @@ from .plan import (
     TurnPlan,
     WavePlan,
 )
+from .servant_state import ServantFieldState, TeamSlot
 from .support_policy import (
     ScrollbarState,
     SupportActionKind,
@@ -79,4 +86,15 @@ __all__ = [
     "SupportSelectionMode",
     "SupportSelectionStateMachine",
     "matches_support_policy",
+]
+
+__all__ += [
+    "AdvancedCardOptions",
+    "BraveChainMode",
+    "ChainType",
+    "DEFAULT_CHAIN_PRIORITY",
+    "ServantFieldState",
+    "ShuffleMode",
+    "TeamSlot",
+    "should_shuffle_cards",
 ]

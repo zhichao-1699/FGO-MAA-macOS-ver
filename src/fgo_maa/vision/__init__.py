@@ -5,6 +5,7 @@ from .card_parser import (
     CommandCardParser,
     classify_card_color_hsv,
 )
+from .servant_tracker import DynamicServantTracker, IdleObservation, ServantTrackerCoords720p
 from .stage_diff import (
     DEFAULT_MATCH_THRESHOLD,
     DEFAULT_WAVE_ROI,
@@ -47,3 +48,5 @@ __all__ = [
     "load_template_with_mask",
     "match_template_score",
 ]
+
+__all__ += ["DynamicServantTracker", "IdleObservation", "ServantTrackerCoords720p"]
