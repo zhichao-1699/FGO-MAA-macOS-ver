@@ -126,7 +126,7 @@ def test_offline_tasker_replays_battle_and_stops_at_max_runs(tmp_path: Path) -> 
     outer_img_dir.mkdir(parents=True)
 
     attack_tpl = _make_distinct_pattern(120, 90, seed=101)
-    back_tpl = _make_distinct_pattern(100, 70, seed=102)
+    back_tpl = _make_distinct_pattern(100, 60, seed=102)
     repeat_tpl = _make_distinct_pattern(160, 60, seed=103)
 
     cv2.imwrite(str(outer_img_dir / "battle_attack.png"), attack_tpl)
@@ -137,13 +137,13 @@ def test_offline_tasker_replays_battle_and_stops_at_max_runs(tmp_path: Path) -> 
     f_idle = np.full((720, 1280, 3), 25, dtype=np.uint8)
     f_idle[550:640, 1080:1200] = attack_tpl
 
-    # Frame 1..3: Card Screen (Back button inside ROI [1080, 580, 200, 140])
+    # Frame 1..3: Card Screen (Back button inside ROI [1120, 645, 160, 75])
     f_cards = np.full((720, 1280, 3), 40, dtype=np.uint8)
-    f_cards[610:680, 1130:1230] = back_tpl
+    f_cards[650:710, 1140:1240] = back_tpl
 
-    # Frame 4: Repeat Quest dialog (Repeat button inside ROI [640, 480, 420, 160])
+    # Frame 4: Repeat Quest dialog (Repeat button inside ROI [690, 540, 300, 95])
     f_repeat = np.full((720, 1280, 3), 55, dtype=np.uint8)
-    f_repeat[520:580, 760:920] = repeat_tpl
+    f_repeat[555:615, 760:920] = repeat_tpl
 
     # 1 click on Attack advances 0->1; 3 card clicks advance 1->2->3->4 (Repeat screen).
     ctrl = _ScriptedReplayController([f_idle, f_cards, f_cards, f_cards, f_repeat])

@@ -9,23 +9,24 @@
     },
     "next": [
       "[JumpBack]Popup_ConnectionRetry",
-      "[JumpBack]Popup_FriendRequest",
       "[JumpBack]Popup_StorySkip",
       "[JumpBack]Popup_CloseDialog",
+      "Result_RepeatQuest",
+      "[JumpBack]Popup_FriendRequest",
+      "Refill_DetectedStop",
       "Support_SelectFirst",
       "Party_StartQuest",
       "Battle_ClickAttack",
       "Battle_SelectTempCards",
-      "Result_RepeatQuest",
       "Result_DropsNext",
       "Result_Bond",
-      "Result_MasterExp",
-      "Refill_DetectedStop"
+      "Result_MasterExp"
     ]
   },
 
   "Popup_ConnectionRetry": {
-    "doc": "Intercept network retry dialog and tap Retry.",
+    "doc": "Intercept network retry dialog (enabled once retry.png is captured).",
+    "enabled": false,
     "recognition": {
       "type": "TemplateMatch",
       "param": {
@@ -41,23 +42,27 @@
   },
 
   "Popup_FriendRequest": {
-    "doc": "Reject post-battle friend request popup.",
+    "doc": "Reject post-battle friend request popup by tapping bottom-left 结束.",
     "recognition": {
       "type": "TemplateMatch",
       "param": {
-        "template": ["outer/friend_reject.png"],
-        "roi": [180, 500, 420, 140],
+        "template": ["outer/friend_request.png"],
+        "roi": [420, 145, 440, 120],
         "threshold": 0.8
       }
     },
     "action": {
-      "type": "Click"
+      "type": "Click",
+      "param": {
+        "target": [280, 595, 100, 35]
+      }
     },
-    "post_delay": 800
+    "post_delay": 900
   },
 
   "Popup_StorySkip": {
-    "doc": "Tap Story Skip button when present, then confirm.",
+    "doc": "Tap Story Skip button when present (enabled once story_skip.png is captured).",
+    "enabled": false,
     "recognition": {
       "type": "TemplateMatch",
       "param": {
@@ -76,6 +81,7 @@
   },
 
   "Popup_StorySkipConfirm": {
+    "enabled": false,
     "recognition": {
       "type": "TemplateMatch",
       "param": {
@@ -91,7 +97,8 @@
   },
 
   "Popup_CloseDialog": {
-    "doc": "Dismiss generic Close button popups (e.g. Bond 10 CE detail).",
+    "doc": "Dismiss generic Close button popups (enabled once close.png is captured).",
+    "enabled": false,
     "recognition": {
       "type": "TemplateMatch",
       "param": {
@@ -107,22 +114,22 @@
   },
 
   "Support_SelectFirst": {
-    "doc": "M1 minimal support picker: detect Support screen and tap first support row.",
+    "doc": "M1 minimal support picker: detect 列表更新 anchor and tap middle of first support row.",
     "recognition": {
       "type": "TemplateMatch",
       "param": {
         "template": ["outer/support_header.png"],
-        "roi": [0, 0, 520, 120],
-        "threshold": 0.78
+        "roi": [860, 80, 140, 105],
+        "threshold": 0.8
       }
     },
     "action": {
       "type": "Click",
       "param": {
-        "target": [640, 270, 80, 40]
+        "target": [440, 270, 140, 45]
       }
     },
-    "post_delay": 1000,
+    "post_delay": 1200,
     "next": [
       "[JumpBack]Popup_ConnectionRetry",
       "[JumpBack]Popup_StorySkip",
@@ -137,8 +144,8 @@
       "type": "TemplateMatch",
       "param": {
         "template": ["outer/start_quest.png"],
-        "roi": [1000, 580, 280, 140],
-        "threshold": 0.78
+        "roi": [1050, 610, 230, 110],
+        "threshold": 0.8
       }
     },
     "action": {
@@ -159,7 +166,7 @@
       "type": "TemplateMatch",
       "param": {
         "template": ["outer/battle_attack.png"],
-        "roi": [1020, 510, 250, 200],
+        "roi": [1040, 530, 190, 150],
         "threshold": 0.78
       }
     },
@@ -173,13 +180,13 @@
   },
 
   "Battle_SelectTempCards": {
-    "doc": "M1 temporary card picker: wait for Attack screen Back button then tap 3 cards.",
+    "doc": "M1 temporary card picker: wait for ◀返回 on Attack screen then tap 3 cards.",
     "recognition": {
       "type": "TemplateMatch",
       "param": {
         "template": ["outer/battle_card_back.png"],
-        "roi": [1080, 580, 200, 140],
-        "threshold": 0.78
+        "roi": [1120, 645, 160, 75],
+        "threshold": 0.8
       }
     },
     "action": {
@@ -193,41 +200,41 @@
     "next": [
       "[JumpBack]Popup_ConnectionRetry",
       "[JumpBack]Popup_StorySkip",
-      "[JumpBack]Popup_FriendRequest",
       "[JumpBack]Popup_CloseDialog",
+      "Result_RepeatQuest",
+      "[JumpBack]Popup_FriendRequest",
       "Battle_ClickAttack",
       "Result_Bond",
       "Result_MasterExp",
-      "Result_DropsNext",
-      "Result_RepeatQuest"
+      "Result_DropsNext"
     ]
   },
 
   "Result_Bond": {
-    "doc": "Post-battle Bond / Victory screen: tap safe area to advance.",
+    "doc": "Post-battle Bond screen: tap safe area to advance.",
     "recognition": {
       "type": "TemplateMatch",
       "param": {
         "template": ["outer/result_bond.png"],
-        "roi": [0, 0, 500, 160],
-        "threshold": 0.78
+        "roi": [55, 150, 290, 85],
+        "threshold": 0.8
       }
     },
     "action": {
       "type": "Click",
       "param": {
-        "target": [640, 620, 80, 40]
+        "target": [580, 600, 120, 40]
       }
     },
-    "post_delay": 800,
+    "post_delay": 900,
     "next": [
       "[JumpBack]Popup_ConnectionRetry",
-      "[JumpBack]Popup_FriendRequest",
       "[JumpBack]Popup_CloseDialog",
+      "Result_RepeatQuest",
+      "[JumpBack]Popup_FriendRequest",
       "Result_Bond",
       "Result_MasterExp",
-      "Result_DropsNext",
-      "Result_RepeatQuest"
+      "Result_DropsNext"
     ]
   },
 
@@ -237,35 +244,35 @@
       "type": "TemplateMatch",
       "param": {
         "template": ["outer/result_exp.png"],
-        "roi": [0, 0, 500, 160],
-        "threshold": 0.78
+        "roi": [625, 165, 250, 85],
+        "threshold": 0.8
       }
     },
     "action": {
       "type": "Click",
       "param": {
-        "target": [640, 620, 80, 40]
+        "target": [580, 600, 120, 40]
       }
     },
-    "post_delay": 800,
+    "post_delay": 900,
     "next": [
       "[JumpBack]Popup_ConnectionRetry",
-      "[JumpBack]Popup_FriendRequest",
       "[JumpBack]Popup_CloseDialog",
+      "Result_RepeatQuest",
+      "[JumpBack]Popup_FriendRequest",
       "Result_MasterExp",
-      "Result_DropsNext",
-      "Result_RepeatQuest"
+      "Result_DropsNext"
     ]
   },
 
   "Result_DropsNext": {
-    "doc": "Drops / Rewards screen: click Next button in bottom-right.",
+    "doc": "Drops / Rewards screen: click 下一步 button in bottom-right.",
     "recognition": {
       "type": "TemplateMatch",
       "param": {
         "template": ["outer/drops_next.png"],
-        "roi": [980, 600, 290, 120],
-        "threshold": 0.78
+        "roi": [940, 595, 340, 100],
+        "threshold": 0.8
       }
     },
     "action": {
@@ -274,22 +281,22 @@
     "post_delay": 1000,
     "next": [
       "[JumpBack]Popup_ConnectionRetry",
-      "[JumpBack]Popup_FriendRequest",
       "[JumpBack]Popup_StorySkip",
       "[JumpBack]Popup_CloseDialog",
       "Result_RepeatQuest",
+      "[JumpBack]Popup_FriendRequest",
       "Result_DropsNext"
     ]
   },
 
   "Result_RepeatQuest": {
-    "doc": "Repeat Quest dialog: click Repeat if under max_runs, else stop cleanly.",
+    "doc": "Repeat Quest dialog: click 连续出击 if under max_runs, else stop cleanly.",
     "recognition": {
       "type": "TemplateMatch",
       "param": {
         "template": ["outer/repeat_quest.png"],
-        "roi": [640, 480, 420, 160],
-        "threshold": 0.78
+        "roi": [690, 540, 300, 95],
+        "threshold": 0.8
       }
     },
     "action": {
@@ -309,13 +316,13 @@
   },
 
   "Refill_DetectedStop": {
-    "doc": "Safety stop when AP Refill dialog appears (M1 never burns apples/SQ without explicit opt-in).",
+    "doc": "Safety stop when 行动力回复 dialog appears (M1 never burns apples/SQ).",
     "recognition": {
       "type": "TemplateMatch",
       "param": {
         "template": ["outer/ap_refill.png"],
-        "roi": [360, 40, 560, 140],
-        "threshold": 0.78
+        "roi": [500, 20, 280, 100],
+        "threshold": 0.8
       }
     },
     "action": {

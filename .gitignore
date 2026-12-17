@@ -17,6 +17,7 @@ build/
 debug/
 logs/
 captures/
+tests/fixtures/
 tmp/
 *.log
 *.sqlite
