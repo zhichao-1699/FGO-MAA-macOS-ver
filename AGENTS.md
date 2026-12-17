@@ -1,0 +1,37 @@
+# fgo-maa
+
+- **状态**：active（规划与环境准备阶段，尚未开始业务编码）
+- **目标**：基于 MaaFramework 面向 Apple Silicon Mac (`macOS 27.3`) + PlayCover 国服 FGO，原生重构 FGA 核心逻辑，构建支持双层扩展与本地 Web 控制台的 FGO 自动化工具，并实践规范驱动的 Antigravity + Codex 多 Agent 联合开发。
+
+## 主控 Agent（Antigravity）工作准则（本子项目全局硬规则）
+- **端到端负责与主动纠偏**：用户定目标和方向，主控负责落到实处——想全、做全、做准并核实。项目的代码、数据、状态和以往决定主控比用户清楚，目标需要但用户未提的要主动补全；若请求里的做法绕远，直接换成更好的方案并用一句话说明原因。
+- **严格分工边界**：只把**接口已定死、与页面无关的独立成块模块**（后端、算法、数据处理、性能优化）交给本机 Codex 写，由主控定接口与验收标准，并严格使用用户指定的**固定档位**（见下）。修改、修审查发现、几十行的小改动、需与页面来回对接口的功能、前端、视觉、拆解与验收**全部由主控自己做**。
+- **任务最小可见面**：给 Codex 派单时只让它看到任务书（`specs/<ID>.md`）和独立工作树（`codex exec --worktree`），它只负责成块代码部分；接口契约、验收标准以及需要一起改的同类位置必须一次性写进任务书。
+- **交回必验**：Codex 交回后，主控必须亲自**通读 `git diff` 并自己跑测试验证**，核实无误后才合入。
+
+## 本机工具链与环境
+- 目标平台：`arm64` macOS 27.3 + `/Applications/PlayCover.app`（`4.0.0.maa`）+ 国服 FGO（16:9 / 720p 基准，M0 实机核验）
+- 本机 Codex：`/opt/homebrew/bin/codex`（`0.154.0`），走 `codex exec --worktree` 派单（`codex mcp-server` 已在 0.149+ 上游移除）
+- **Codex 固定档位**：`-m gpt-6-astra -c model_reasoning_effort=medium`（实测可用，严禁擅自升降档）
+- Git 仓库：独立仓库，远程 `origin` 为 `git@github.com:zhichao-1699/FGO-automation-from-MAA-framework.git`
+- Python 环境：`uv` + Python 3.12 + `maafw`（M0 安装初始化）
+- 运行 / 测试：待 M0 初始化后填入
+
+## 架构硬约束
+- **控制层三通道**：保留 `hybrid`（`CustomController`：ScreenCaptureKit 截屏 + MaaTools TCP 触控，针对 macOS 27.3）、`playcover`（纯 MaaTools）、`macos`（纯 ScreenCaptureKit+系统输入），M0 实机定默认。
+- **严格分层**：声明式 Pipeline V2（含 `[JumpBack]`）管页面流转；`src/fgo_maa/domain/` **零 `maa` 依赖**、100% 离线可测；`agent/` 做薄桥接；剧本统一走 `BattlePlan` IR + 可插拔导入器（YAML / FGA / Chaldea）。
+- **双层扩展**：独立功能放 `tasks/`；战斗横切逻辑（茶壶、掉落耗时统计、通知）放 `hooks/`，禁止侵入核心战斗循环。
+- **离线 TDD 优先**：新界面先采 720p PNG 夹具进 `tests/fixtures/`，先离线回归再连实机。
+
+## Codex Worker 约束（派单时生效）
+- 仅以指定 `specs/<ID>.md` 为唯一事实来源，仅改动任务书白名单文件与对应单测；不擅改接口签名、不跑无关全量套件。
+
+## 当前进度
+- [x] 子项目建档、三仓库浅克隆（`refs/`）、底层管线探测与 `/grill-me` 架构定稿
+- [x] 安装并冒烟验证本机 `/opt/homebrew/bin/codex`（`0.154.0`，固定档位 `gpt-6-astra` + `medium`）
+- [x] 完成本地 Git 初始化、`.gitignore` 与 GitHub 远程仓库联通
+- [ ] 待用户拍板后启动 **Milestone 0**（装 `uv` + 初始化 Python 3.12 工程 + macOS 27.3 三通道 PlayCover 冒烟）
+
+## 延伸记录（按需查阅）
+- `notes/plan.md`：定稿架构蓝图、三仓库探测细节、M0~M5 路线图与多 Agent 协作 SOP
+- `notes/decisions.md`：开工后用于记录架构决策与实机排坑账本

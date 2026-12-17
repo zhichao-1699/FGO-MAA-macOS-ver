@@ -1,0 +1,35 @@
+# Upstream reference clones (large, nested git repos; read-only local refs)
+refs/
+
+# Python / uv / virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime logs, MaaFramework debug draws, temporary captures & local telemetry
+debug/
+logs/
+captures/
+tmp/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# Local secrets / personal config overrides
+.env
+.env.*
+local_config.yaml
+
+# macOS / Editor clutter
+.DS_Store
+._*
+.vscode/
+.idea/
