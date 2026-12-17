@@ -17,9 +17,15 @@ from .plan import (
     BraveChainMode,
     CardAffinity,
     CardPriorityRule,
+    CardSlotRule,
+    CardSlotRuleType,
+    CardStrategy,
     CardType,
     ChainType,
+    CritCompareOp,
+    HandCondition,
     ShuffleMode,
+    _normalize_card_pattern,
 )
 
 
@@ -31,6 +37,7 @@ class CommandCardSlot(BaseModel):
     affinity: CardAffinity = CardAffinity.NORMAL
     stunned: bool = False
     servant_slot: int | None = Field(default=None, ge=1, le=3)
+    crit_rate: int | None = Field(default=None, ge=0, le=100)
 
 
 class PlannedPick(BaseModel):
@@ -244,3 +251,122 @@ def _advanced_plan(
         + ordinary[before:],
         backup_cards=tuple(c.slot for c in ordered[needed:]),
     )
+
+
+def matches_card_pattern(card: CommandCardSlot, pattern: str) -> bool:
+    """Match a servant/color pattern against a playable face card."""
+    if card.stunned:
+        return False
+    pattern = _normalize_card_pattern(pattern)
+    if pattern == "*":
+        return True
+    return (pattern[0] == "*" or card.servant_slot == int(pattern[0])) and (
+        pattern[1] == "*"
+        or card.card_type
+        == {"B": CardType.BUSTER, "A": CardType.ARTS, "Q": CardType.QUICK}[pattern[1]]
+    )
+
+
+def matches_hand_condition(
+    cards: Sequence[CommandCardSlot],
+    condition: HandCondition,
+    *,
+    total_stars: int | None = None,
+    ready_nps: Sequence[int] = (),
+) -> bool:
+    """Evaluate known stars, NP readiness and the union of matching face cards."""
+    rank_command_cards(cards, CardPriorityRule())
+    if condition.min_total_stars is not None and (
+        total_stars is None or total_stars < condition.min_total_stars
+    ):
+        return False
+    if condition.max_total_stars is not None and (
+        total_stars is None or total_stars > condition.max_total_stars
+    ):
+        return False
+    if not set(condition.required_ready_nps).issubset(ready_nps):
+        return False
+    if condition.required_cards:
+        return (
+            sum(
+                any(matches_card_pattern(card, pattern) for pattern in condition.required_cards)
+                and (
+                    condition.min_card_crit is None
+                    or (card.crit_rate is not None and card.crit_rate >= condition.min_card_crit)
+                )
+                for card in cards
+            )
+            >= condition.min_matching_cards
+        )
+    return True
+
+
+def _matches_crit(card: CommandCardSlot, rule: CardSlotRule) -> bool:
+    active = rule.crit_threshold > 0 or (
+        rule.crit_op is CritCompareOp.LE and rule.crit_threshold < 100
+    )
+    if not active:
+        return True
+    if card.crit_rate is None:
+        return False
+    if rule.crit_op is CritCompareOp.GE:
+        return card.crit_rate >= rule.crit_threshold
+    return card.crit_rate <= rule.crit_threshold
+
+
+def select_by_card_strategies(
+    cards: Sequence[CommandCardSlot],
+    strategies: Sequence[CardStrategy],
+    priority: CardPriorityRule,
+    *,
+    ready_nps: Sequence[int] | None = None,
+) -> CardSelectionPlan | None:
+    """Try ordered, greedy slot rules; failed strategies leave no used-card state."""
+    ranked = rank_command_cards(cards, priority)
+    ready = None if ready_nps is None else set(ready_nps)
+    for strategy in strategies:
+        used_face_slots: set[int] = set()
+        used_np_slots: set[int] = set()
+        picks = []
+        for rule in (strategy.slot1, strategy.slot2, strategy.slot3):
+            if rule.rule_type is CardSlotRuleType.NP:
+                slot = next(
+                    (
+                        s
+                        for s in rule.np_slots
+                        if s not in used_np_slots and (ready is None or s in ready)
+                    ),
+                    None,
+                )
+                if slot is None:
+                    break
+                used_np_slots.add(slot)
+                picks.append(PlannedPick(kind="np", slot=slot))
+                continue
+            available = [c for c in ranked if c.slot not in used_face_slots]
+            matching_crit = [c for c in available if _matches_crit(c, rule)]
+            if rule.rule_type is CardSlotRuleType.ANY:
+                # ANY prefers the threshold, but remains a ranked fallback.
+                chosen = next(iter(matching_crit or available), None)
+            else:
+                if rule.crit_threshold > 0 and rule.crit_op is CritCompareOp.GE:
+                    matching_crit.sort(key=lambda c: -c.crit_rate)
+                chosen = next(
+                    (
+                        c
+                        for pattern in rule.card_patterns
+                        for c in matching_crit
+                        if matches_card_pattern(c, pattern)
+                    ),
+                    None,
+                )
+            if chosen is None:
+                break
+            used_face_slots.add(chosen.slot)
+            picks.append(PlannedPick(kind="card", slot=chosen.slot))
+        else:
+            return CardSelectionPlan(
+                picks=tuple(picks),
+                backup_cards=tuple(c.slot for c in ranked if c.slot not in used_face_slots),
+            )
+    return None

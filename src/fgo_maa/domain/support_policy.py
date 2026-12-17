@@ -48,6 +48,12 @@ class SupportActionKind(StrEnum):
     ABORT = "abort"
 
 
+class GrandBondCeEffect(StrEnum):
+    IGNORE = "ignore"
+    DEFAULT = "default"
+    NP_50 = "np_50"
+
+
 class SupportPolicy(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -63,6 +69,12 @@ class SupportPolicy(BaseModel):
     max_updates: int = Field(default=3, ge=0, le=30)
     refresh_cooldown_sec: float = Field(default=10.0, ge=0.0, le=60.0)
     fallback: SupportFallbackMode = SupportFallbackMode.FIRST
+    min_np_level: int = Field(default=1, ge=1, le=5)
+    min_servant_level: int = Field(default=1, ge=1, le=120)
+    append_skill_max: tuple[bool, bool, bool, bool, bool] = (False,) * 5
+    grand_servant: bool = False
+    grand_bond_ce_effect: GrandBondCeEffect = GrandBondCeEffect.IGNORE
+    require_both_normal_and_reward_ce: bool = False
 
 
 class SupportRowCandidate(BaseModel):
@@ -78,6 +90,15 @@ class SupportRowCandidate(BaseModel):
     is_mlb: bool = False
     is_friend: bool = False
     skills_maxed: tuple[bool, bool, bool] = (False, False, False)
+    np_level: int | None = Field(default=None, ge=1, le=5)
+    servant_level: int | None = Field(default=None, ge=1, le=120)
+    append_skills_maxed: tuple[bool, bool, bool, bool, bool] = (False,) * 5
+    is_grand: bool = False
+    grand_normal_ce: str | None = None
+    grand_reward_ce: str | None = None
+    grand_normal_mlb: bool = False
+    grand_reward_mlb: bool = False
+    grand_bond_ce_effect: GrandBondCeEffect = GrandBondCeEffect.IGNORE
 
 
 class SupportScreenSnapshot(BaseModel):
@@ -100,15 +121,58 @@ class SupportDecision(BaseModel):
 
 def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> bool:
     """Return True if a scanned support row satisfies every requirement in `policy`."""
-    return not (
+    if (
         (policy.friends_only and not row.is_friend)
         or (policy.servants and row.matched_servant not in policy.servants)
-        or (policy.craft_essences and row.matched_ce not in policy.craft_essences)
-        or (policy.mlb_only and not row.is_mlb)
         or any(
             required and not actual
             for required, actual in zip(policy.skill_max, row.skills_maxed, strict=True)
         )
+        or (
+            policy.min_np_level > 1 and (row.np_level is None or row.np_level < policy.min_np_level)
+        )
+        or (
+            policy.min_servant_level > 1
+            and (row.servant_level is None or row.servant_level < policy.min_servant_level)
+        )
+        or any(
+            required and not actual
+            for required, actual in zip(
+                policy.append_skill_max, row.append_skills_maxed, strict=True
+            )
+        )
+        or (policy.grand_servant and not row.is_grand)
+        or (
+            policy.grand_servant
+            and policy.grand_bond_ce_effect is not GrandBondCeEffect.IGNORE
+            and row.grand_bond_ce_effect is not policy.grand_bond_ce_effect
+        )
+        or (policy.require_both_normal_and_reward_ce and not row.is_grand)
+    ):
+        return False
+    if row.is_grand and (
+        row.grand_normal_ce is not None
+        or row.grand_reward_ce is not None
+        or policy.require_both_normal_and_reward_ce
+    ):
+        if policy.craft_essences:
+            normal_ok = row.grand_normal_ce in policy.craft_essences and (
+                not policy.mlb_only or row.grand_normal_mlb
+            )
+            reward_ok = row.grand_reward_ce in policy.craft_essences and (
+                not policy.mlb_only or row.grand_reward_mlb
+            )
+            if policy.require_both_normal_and_reward_ce:
+                return normal_ok and reward_ok
+            return (
+                normal_ok
+                or reward_ok
+                or (row.matched_ce in policy.craft_essences and (not policy.mlb_only or row.is_mlb))
+            )
+        return True
+    return not (
+        (policy.craft_essences and row.matched_ce not in policy.craft_essences)
+        or (policy.mlb_only and not row.is_mlb)
     )
 
 

@@ -2,7 +2,14 @@
 
 from pydantic import BaseModel, ConfigDict
 
-from .plan import AdvancedCardOptions, BattlePlan, CardPriorityRule, TurnAction
+from .plan import (
+    AdvancedCardOptions,
+    BattlePlan,
+    CardPriorityRule,
+    CardStrategy,
+    ConditionalSkillBlock,
+    TurnAction,
+)
 
 
 class TurnContext(BaseModel):
@@ -14,6 +21,9 @@ class TurnContext(BaseModel):
     actions: tuple[TurnAction, ...]
     card_priority: CardPriorityRule
     card_options: AdvancedCardOptions | None = None
+    is_extra_turn: bool = False
+    conditional_blocks: tuple[ConditionalSkillBlock, ...] = ()
+    card_strategies: tuple[CardStrategy, ...] = ()
 
 
 class BattleState:
@@ -29,13 +39,22 @@ class BattleState:
         else:
             self.turn_in_wave += 1
         self.total_turn += 1
+        is_extra = self.plan.is_extra_turn(self.wave_index, self.turn_in_wave)
+        turn = self.plan.turn_plan_for(self.wave_index, self.turn_in_wave)
         return TurnContext(
             wave_index=self.wave_index,
             turn_in_wave=self.turn_in_wave,
             total_turn=self.total_turn,
-            actions=self.plan.actions_for(self.wave_index, self.turn_in_wave),
+            actions=(
+                self.plan.extra_actions_for(self.wave_index)
+                if is_extra
+                else self.plan.actions_for(self.wave_index, self.turn_in_wave)
+            ),
             card_priority=self.plan.card_priority_for(self.wave_index),
-            card_options=self.plan.card_options_for(self.wave_index),
+            card_options=self.plan.card_options_for(self.wave_index, extra_turn=is_extra),
+            is_extra_turn=is_extra,
+            conditional_blocks=turn.conditional_blocks if turn is not None else (),
+            card_strategies=self.plan.card_strategies_for(self.wave_index, self.turn_in_wave),
         )
 
     def reset(self, *, reset_skill_confirmation: bool = False) -> None:

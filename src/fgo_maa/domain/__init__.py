@@ -10,8 +10,11 @@ from .card_planner import (
     CommandCardSlot,
     PlannedPick,
     ShuffleMode,
+    matches_card_pattern,
+    matches_hand_condition,
     plan_command_cards,
     rank_command_cards,
+    select_by_card_strategies,
     should_shuffle_cards,
 )
 from .plan import (
@@ -21,8 +24,15 @@ from .plan import (
     CardAffinity,
     CardPriorityItem,
     CardPriorityRule,
+    CardSlotRule,
+    CardSlotRuleType,
+    CardStrategy,
     CardType,
     CommandSpellAction,
+    CommandSpellEffect,
+    ConditionalSkillBlock,
+    CritCompareOp,
+    HandCondition,
     MasterSkillAction,
     NoOpAction,
     OrderChangeAction,
@@ -36,6 +46,7 @@ from .plan import (
 )
 from .servant_state import ServantFieldState, TeamSlot
 from .support_policy import (
+    GrandBondCeEffect,
     ScrollbarState,
     SupportActionKind,
     SupportClass,
@@ -97,4 +108,18 @@ __all__ += [
     "ShuffleMode",
     "TeamSlot",
     "should_shuffle_cards",
+]
+
+__all__ += [
+    "CardSlotRule",
+    "CardSlotRuleType",
+    "CardStrategy",
+    "CommandSpellEffect",
+    "ConditionalSkillBlock",
+    "CritCompareOp",
+    "GrandBondCeEffect",
+    "HandCondition",
+    "matches_card_pattern",
+    "matches_hand_condition",
+    "select_by_card_strategies",
 ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
 
@@ -105,8 +106,15 @@ class MasterSkillAction(_FrozenModel):
     target: SkillTarget | None = None
 
 
+class CommandSpellEffect(StrEnum):
+    NP_CHARGE = "np_charge"
+    HEAL = "heal"
+    REVIVE = "revive"
+
+
 class CommandSpellAction(_FrozenModel):
     kind: Literal["command_spell"] = "command_spell"
+    effect: CommandSpellEffect = CommandSpellEffect.NP_CHARGE
     spell: int = 1
     target: SkillTarget | None = None
 
@@ -200,11 +208,76 @@ class AdvancedCardOptions(_FrozenModel):
         return self
 
 
+def _normalize_card_pattern(pattern: str) -> str:
+    pattern = "".join(pattern.split()).upper()
+    if not re.fullmatch(r"(?:[123*][BAQ*]|\*)", pattern):
+        raise ValueError(f"invalid card pattern: {pattern!r}")
+    return pattern
+
+
+class CritCompareOp(StrEnum):
+    GE = "ge"
+    LE = "le"
+
+
+class CardSlotRuleType(StrEnum):
+    NP = "np"
+    CARD = "card"
+    ANY = "any"
+
+
+class CardSlotRule(_FrozenModel):
+    rule_type: CardSlotRuleType = CardSlotRuleType.ANY
+    np_slots: tuple[Annotated[int, Field(ge=1, le=3)], ...] = ()
+    card_patterns: tuple[str, ...] = ()
+    crit_threshold: int = Field(default=0, ge=0, le=100)
+    crit_op: CritCompareOp = CritCompareOp.GE
+
+    @field_validator("card_patterns")
+    @classmethod
+    def validate_patterns(cls, patterns: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(_normalize_card_pattern(pattern) for pattern in patterns)
+
+
+class CardStrategy(_FrozenModel):
+    name: str = ""
+    slot1: CardSlotRule = Field(default_factory=CardSlotRule)
+    slot2: CardSlotRule = Field(default_factory=CardSlotRule)
+    slot3: CardSlotRule = Field(default_factory=CardSlotRule)
+    color_first: bool = True
+    breakpoints: tuple[bool, bool] = (False, False)
+
+
+class HandCondition(_FrozenModel):
+    required_cards: tuple[str, ...] = ()
+    min_matching_cards: int = Field(default=1, ge=0, le=5)
+    min_total_stars: int | None = Field(default=None, ge=0, le=99)
+    max_total_stars: int | None = Field(default=None, ge=0, le=99)
+    min_card_crit: int | None = Field(default=None, ge=0, le=100)
+    required_ready_nps: tuple[Annotated[int, Field(ge=1, le=3)], ...] = ()
+
+    @field_validator("required_cards")
+    @classmethod
+    def validate_patterns(cls, patterns: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(_normalize_card_pattern(pattern) for pattern in patterns)
+
+
+class ConditionalSkillBlock(_FrozenModel):
+    condition: HandCondition
+    actions: tuple[TurnAction, ...] = ()
+    stop_on_match: bool = False
+
+
 class TurnPlan(_FrozenModel):
+    conditional_blocks: tuple[ConditionalSkillBlock, ...] = ()
+    card_strategies: tuple[CardStrategy, ...] = ()
     actions: tuple[TurnAction, ...] = ()
 
 
 class WavePlan(_FrozenModel):
+    extra_actions: tuple[TurnAction, ...] = ()
+    extra_card_options: AdvancedCardOptions | None = None
+    extra_card_strategies: tuple[CardStrategy, ...] = ()
     turns: tuple[TurnPlan, ...] = ()
     card_priority: CardPriorityRule | None = None
     card_options: AdvancedCardOptions | None = None
@@ -232,13 +305,47 @@ class BattlePlan(_FrozenModel):
             return self.waves[wave_index].card_priority or self.default_card_priority
         return self.default_card_priority
 
-    def card_options_for(self, wave_index: int) -> AdvancedCardOptions | None:
+    def is_extra_turn(self, wave_index: int, turn_index: int) -> bool:
+        return 0 <= wave_index < len(self.waves) and turn_index >= len(self.waves[wave_index].turns)
+
+    def turn_plan_for(self, wave_index: int, turn_index: int) -> TurnPlan | None:
         if 0 <= wave_index < len(self.waves):
-            return self.waves[wave_index].card_options or self.default_card_options
+            turns = self.waves[wave_index].turns
+            if 0 <= turn_index < len(turns):
+                return turns[turn_index]
+        return None
+
+    def extra_actions_for(self, wave_index: int) -> tuple[TurnAction, ...]:
+        return self.waves[wave_index].extra_actions if 0 <= wave_index < len(self.waves) else ()
+
+    def card_strategies_for(self, wave_index: int, turn_index: int) -> tuple[CardStrategy, ...]:
+        turn = self.turn_plan_for(wave_index, turn_index)
+        if turn is not None:
+            return turn.card_strategies
+        if self.is_extra_turn(wave_index, turn_index):
+            return self.waves[wave_index].extra_card_strategies
+        return ()
+
+    def card_options_for(
+        self, wave_index: int, *, extra_turn: bool = False
+    ) -> AdvancedCardOptions | None:
+        if 0 <= wave_index < len(self.waves):
+            wave = self.waves[wave_index]
+            if extra_turn and wave.extra_card_options is not None:
+                return wave.extra_card_options
+            return wave.card_options or self.default_card_options
         return self.default_card_options
 
     def needs_servant_tracking(self) -> bool:
-        candidates = [self.default_card_options, *(wave.card_options for wave in self.waves)]
+        if any(
+            wave.extra_card_strategies
+            or any(turn.conditional_blocks or turn.card_strategies for turn in wave.turns)
+            for wave in self.waves
+        ):
+            return True
+        candidates = [self.default_card_options]
+        for wave in self.waves:
+            candidates.extend((wave.card_options, wave.extra_card_options))
         for opt in candidates:
             if opt is None:
                 continue

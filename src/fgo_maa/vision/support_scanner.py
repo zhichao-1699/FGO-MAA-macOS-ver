@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from fgo_maa.domain.support_policy import (
+    GrandBondCeEffect,
     ScrollbarState,
     SupportRowCandidate,
     SupportScreenSnapshot,
@@ -48,6 +49,18 @@ class SupportLayout720p:
     SCROLLBAR_TOP_H = 72
     SCROLLBAR_BOTTOM_Y = 636
     SCROLLBAR_BOTTOM_H = 76
+    GRAND_CE_X = 214
+    GRAND_CE_W = 165
+    GRAND_NORMAL_DY_START = 35
+    GRAND_NORMAL_DY_END = 88
+    GRAND_REWARD_DY_START = 124
+    GRAND_REWARD_DY_END = 176
+    GRAND_BOND_EFFECT_X = 216
+    GRAND_BOND_EFFECT_W = 36
+    GRAND_BOND_EFFECT_DY_START = 82
+    GRAND_BOND_EFFECT_DY_END = 122
+    GRAND_MLB_X = 345
+    GRAND_MLB_W = 36
     DEFAULT_FRIEND_LOCK_CROP_LEFT = 8
 
 
@@ -206,6 +219,10 @@ class SupportScreenScanner:
         mlb_template: TemplateWithMask | None = None,
         skill_ten_template: TemplateWithMask | None = None,
         scrollbar_top_template: TemplateWithMask | None = None,
+        grand_indicator_template: TemplateWithMask | None = None,
+        grand_bond_np_template: TemplateWithMask | None = None,
+        grand_bond_default_template: TemplateWithMask | None = None,
+        grand_threshold: float = 0.72,
         confirm_threshold: float = 0.80,
         servant_threshold: float = 0.78,
         ce_threshold: float = 0.78,
@@ -216,6 +233,10 @@ class SupportScreenScanner:
     ) -> None:
         if friend_lock_crop_left < 0:
             raise ValueError("friend_lock_crop_left must be nonnegative")
+        self.grand_indicator_template = grand_indicator_template
+        self.grand_bond_np_template = grand_bond_np_template
+        self.grand_bond_default_template = grand_bond_default_template
+        self.grand_threshold = grand_threshold
         self.confirm_template = confirm_template
         self.friend_template = friend_template
         self.mlb_template = mlb_template
@@ -232,6 +253,9 @@ class SupportScreenScanner:
     @classmethod
     def from_support_dir(cls, support_dir: Path | None, **kwargs) -> "SupportScreenScanner":
         filenames = {
+            "grand_indicator_template": "grand_indicator.png",
+            "grand_bond_np_template": "grand_bond_np.png",
+            "grand_bond_default_template": "grand_bond_default.png",
             "confirm_template": "confirm_setup.png",
             "friend_template": "friend_icon.png",
             "mlb_template": "limit_broken.png",
@@ -312,6 +336,54 @@ class SupportScreenScanner:
                     and match_template_score(region(x, w, start, end), template) >= threshold
                 )
 
+            # No fixed indicator ROI is specified; search only this support row.
+            is_grand = detected(
+                self.grand_indicator_template,
+                self.grand_threshold,
+                layout.ROW_X,
+                layout.ROW_WIDTH,
+                layout.ROW_TOP_OFFSET,
+                layout.ROW_TOP_OFFSET + layout.ROW_HEIGHT,
+            )
+            grand_ces = [None, None]
+            grand_mlbs = [False, False]
+            bond_effect = GrandBondCeEffect.IGNORE
+            if is_grand:
+                for ce_index, (start, end) in enumerate(
+                    (
+                        (layout.GRAND_NORMAL_DY_START, layout.GRAND_NORMAL_DY_END),
+                        (layout.GRAND_REWARD_DY_START, layout.GRAND_REWARD_DY_END),
+                    )
+                ):
+                    grand_ces[ce_index], _ = self._best_match(
+                        region(layout.GRAND_CE_X, layout.GRAND_CE_W, start, end),
+                        ce_templates,
+                        self.ce_threshold,
+                    )
+                    grand_mlbs[ce_index] = detected(
+                        self.mlb_template,
+                        self.mlb_threshold,
+                        layout.GRAND_MLB_X,
+                        layout.GRAND_MLB_W,
+                        start,
+                        end,
+                    )
+                effect, _ = self._best_match(
+                    region(
+                        layout.GRAND_BOND_EFFECT_X,
+                        layout.GRAND_BOND_EFFECT_W,
+                        layout.GRAND_BOND_EFFECT_DY_START,
+                        layout.GRAND_BOND_EFFECT_DY_END,
+                    ),
+                    {
+                        GrandBondCeEffect.NP_50: self.grand_bond_np_template,
+                        GrandBondCeEffect.DEFAULT: self.grand_bond_default_template,
+                    },
+                    self.grand_threshold,
+                )
+                if effect is not None:
+                    bond_effect = effect
+
             candidates.append(
                 SupportRowCandidate(
                     row_index=index,
@@ -326,6 +398,12 @@ class SupportScreenScanner:
                         layout.ROW_WIDTH,
                         layout.ROW_HEIGHT,
                     ),
+                    is_grand=is_grand,
+                    grand_normal_ce=grand_ces[0],
+                    grand_reward_ce=grand_ces[1],
+                    grand_normal_mlb=grand_mlbs[0],
+                    grand_reward_mlb=grand_mlbs[1],
+                    grand_bond_ce_effect=bond_effect,
                     matched_servant=servant,
                     servant_score=servant_score,
                     matched_ce=ce,
