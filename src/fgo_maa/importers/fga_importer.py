@@ -8,8 +8,10 @@ from typing import Any
 from pydantic import ValidationError
 
 from fgo_maa.domain.plan import (
+    AdvancedCardOptions,
     AttackAction,
     BattlePlan,
+    BraveChainMode,
     CardPriorityRule,
     CommandSpellAction,
     MasterSkillAction,
@@ -17,11 +19,18 @@ from fgo_maa.domain.plan import (
     OrderChangeAction,
     PlanParseError,
     ServantSkillAction,
+    ShuffleMode,
     SkillTarget,
     TargetEnemyAction,
     TurnAction,
     TurnPlan,
     WavePlan,
+)
+from fgo_maa.domain.support_policy import (
+    SupportClass,
+    SupportFallbackMode,
+    SupportPolicy,
+    SupportSelectionMode,
 )
 
 _TARGETS: dict[str, SkillTarget] = {
@@ -138,6 +147,122 @@ def parse_fga_command(command: str) -> tuple[WavePlan, ...]:
     )
 
 
+def _parse_fga_support(data: Mapping[str, Any]) -> SupportPolicy | None:
+    keys = (
+        "support_selection_mode",
+        "support_mode",
+        "support_class",
+        "support_also_check_all",
+        "support_servants",
+        "support_ces",
+        "support_mlb",
+        "support_friends_only",
+        "support_fallback",
+        "support_skill_max",
+    )
+    if not any(k in data for k in keys):
+        return None
+
+    raw_mode = str(data.get("support_selection_mode", data.get("support_mode", "first"))).lower()
+    mode_map = {
+        "first": SupportSelectionMode.FIRST,
+        "preferred": SupportSelectionMode.PREFERRED,
+        "manual": SupportSelectionMode.MANUAL,
+    }
+    if raw_mode not in mode_map:
+        raise PlanParseError(f"invalid FGA support_selection_mode: {raw_mode!r}")
+
+    raw_class = str(data.get("support_class", "none")).lower()
+    try:
+        support_class = SupportClass(raw_class)
+    except ValueError as exc:
+        raise PlanParseError(f"invalid FGA support_class: {raw_class!r}") from exc
+
+    raw_fallback = str(data.get("support_fallback", "first")).lower()
+    try:
+        fallback = SupportFallbackMode(raw_fallback)
+    except ValueError as exc:
+        raise PlanParseError(f"invalid FGA support_fallback: {raw_fallback!r}") from exc
+
+    def _to_names(val: Any) -> tuple[str, ...]:
+        if val is None:
+            return ()
+        if isinstance(val, str):
+            return tuple(x.strip() for x in val.split(",") if x.strip())
+        if isinstance(val, (list, tuple)):
+            return tuple(str(x).strip() for x in val if str(x).strip())
+        raise PlanParseError(f"invalid FGA support list value: {val!r}")
+
+    raw_skills = data.get("support_skill_max", (False, False, False))
+    if not isinstance(raw_skills, (list, tuple)) or len(raw_skills) != 3:
+        raise PlanParseError("support_skill_max must be a 3-element boolean sequence")
+    skill_max = (bool(raw_skills[0]), bool(raw_skills[1]), bool(raw_skills[2]))
+
+    return SupportPolicy(
+        mode=mode_map[raw_mode],
+        support_class=support_class,
+        also_check_all=bool(data.get("support_also_check_all", False)),
+        servants=_to_names(data.get("support_servants")),
+        craft_essences=_to_names(data.get("support_ces")),
+        mlb_only=bool(data.get("support_mlb", False)),
+        friends_only=bool(data.get("support_friends_only", False)),
+        skill_max=skill_max,
+        fallback=fallback,
+    )
+
+
+def _parse_fga_card_options(data: Mapping[str, Any]) -> AdvancedCardOptions | None:
+    keys = (
+        "rearrange_cards",
+        "brave_chains",
+        "shuffle_cards",
+        "use_servant_priority",
+        "servant_priority",
+        "use_chain_priority",
+    )
+    if not any(k in data for k in keys):
+        return None
+
+    brave_map = {
+        "none": BraveChainMode.NONE,
+        "withnp": BraveChainMode.WITH_NP,
+        "with_np": BraveChainMode.WITH_NP,
+        "avoid": BraveChainMode.AVOID,
+        "always": BraveChainMode.ALWAYS,
+    }
+    raw_brave = str(data.get("brave_chains", "none")).lower()
+    if raw_brave not in brave_map:
+        raise PlanParseError(f"invalid FGA brave_chains: {raw_brave!r}")
+
+    shuffle_map = {
+        "none": ShuffleMode.NONE,
+        "noeffective": ShuffleMode.NO_EFFECTIVE,
+        "no_effective": ShuffleMode.NO_EFFECTIVE,
+        "nonpmatching": ShuffleMode.NO_NP_MATCHING,
+        "no_np_matching": ShuffleMode.NO_NP_MATCHING,
+    }
+    raw_shuffle = str(data.get("shuffle_cards", "none")).lower()
+    if raw_shuffle not in shuffle_map:
+        raise PlanParseError(f"invalid FGA shuffle_cards: {raw_shuffle!r}")
+
+    raw_sp = data.get("servant_priority", (1, 2, 3))
+    if isinstance(raw_sp, str):
+        sp = tuple(int(tok.strip()) for tok in raw_sp.split(",") if tok.strip())
+    elif isinstance(raw_sp, (list, tuple)):
+        sp = tuple(int(x) for x in raw_sp)
+    else:
+        raise PlanParseError(f"invalid servant_priority: {raw_sp!r}")
+
+    return AdvancedCardOptions(
+        use_servant_priority=bool(data.get("use_servant_priority", False)),
+        servant_priority=sp,
+        brave_chain=brave_map[raw_brave],
+        use_chain_priority=bool(data.get("use_chain_priority", False)),
+        rearrange_cards=bool(data.get("rearrange_cards", False)),
+        shuffle_mode=shuffle_map[raw_shuffle],
+    )
+
+
 def import_fga_config(data: Mapping[str, Any]) -> BattlePlan:
     if not isinstance(data, Mapping):
         raise PlanParseError("FGA configuration must be an object")
@@ -161,6 +286,8 @@ def import_fga_config(data: Mapping[str, Any]) -> BattlePlan:
                 waves.append(WavePlan())
             for index, priority in enumerate(priorities):
                 waves[index] = WavePlan(turns=waves[index].turns, card_priority=priority)
+    support_policy = _parse_fga_support(data)
+    default_card_options = _parse_fga_card_options(data)
     try:
         return BattlePlan(
             name=data.get("autoskill_name", "unnamed"),
@@ -168,6 +295,8 @@ def import_fga_config(data: Mapping[str, Any]) -> BattlePlan:
             party=None if party == -1 else party + 1,
             waves=tuple(waves),
             default_card_priority=default_priority,
+            default_card_options=default_card_options,
+            support=support_policy,
         )
     except ValidationError as exc:
         raise PlanParseError(f"invalid FGA configuration: {exc}") from exc

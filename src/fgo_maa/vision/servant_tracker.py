@@ -146,11 +146,16 @@ class DynamicServantTracker:
                 self.portrait_same_threshold
             )
             was_support = self.state.support_team_slot == team
+            support_changed = (
+                self.idle_support_badge_template is not None and was_support != is_support
+            )
             if was_support and is_support and different:
                 self.check_patches[team] = [patch]
                 self.face_patches.pop(team, None)
+                self.state.form_np_types.pop(team, None)
+                self.state.transformed_np_types.pop(team, None)
                 changed.append(slot)
-            elif different or was_support != is_support:
+            elif different or support_changed:
                 new_team = self.state.promote_next_sub(slot)
                 changed.append(slot)
                 if new_team is not TeamSlot.UNKNOWN:

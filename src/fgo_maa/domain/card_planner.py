@@ -3,13 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from enum import StrEnum
 from itertools import combinations
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .plan import AttackAction, CardAffinity, CardPriorityRule, CardType
+from .plan import (
+    DEFAULT_CHAIN_PRIORITY as DEFAULT_CHAIN_PRIORITY,
+)
+from .plan import (
+    AdvancedCardOptions,
+    AttackAction,
+    BraveChainMode,
+    CardAffinity,
+    CardPriorityRule,
+    CardType,
+    ChainType,
+    ShuffleMode,
+)
 
 
 class CommandCardSlot(BaseModel):
@@ -99,56 +110,6 @@ def plan_command_cards(
     return CardSelectionPlan(
         picks=picks, backup_cards=tuple(card.slot for card in ranked[len(ordinary) :])
     )
-
-
-class BraveChainMode(StrEnum):
-    NONE = "none"
-    WITH_NP = "with_np"
-    AVOID = "avoid"
-    ALWAYS = "always"
-
-
-class ChainType(StrEnum):
-    MIGHTY = "mighty"
-    BUSTER = "buster"
-    ARTS = "arts"
-    QUICK = "quick"
-    AVOID = "avoid"
-
-
-class ShuffleMode(StrEnum):
-    NONE = "none"
-    NO_EFFECTIVE = "no_effective"
-    NO_NP_MATCHING = "no_np_matching"
-
-
-DEFAULT_CHAIN_PRIORITY: tuple[ChainType, ...] = (
-    ChainType.MIGHTY,
-    ChainType.ARTS,
-    ChainType.BUSTER,
-    ChainType.QUICK,
-)
-
-
-class AdvancedCardOptions(BaseModel, frozen=True):
-    use_servant_priority: bool = False
-    servant_priority: tuple[int, ...] = (1, 2, 3)
-    brave_chain: BraveChainMode = BraveChainMode.NONE
-    use_chain_priority: bool = False
-    chain_priority: tuple[ChainType, ...] = DEFAULT_CHAIN_PRIORITY
-    rearrange_cards: bool = False
-    np_card_types: dict[int, CardType] = Field(default_factory=dict)
-    shuffle_mode: ShuffleMode = ShuffleMode.NONE
-
-    @model_validator(mode="after")
-    def validate_slots(self) -> Self:
-        if len(set(self.servant_priority)) != len(self.servant_priority) or any(
-            slot not in (1, 2, 3) for slot in self.servant_priority
-        ):
-            raise ValueError("servant priority must contain distinct slots between 1 and 3")
-        if any(slot not in (1, 2, 3) for slot in self.np_card_types):
-            raise ValueError("NP color keys must be between 1 and 3")
-        return self
 
 
 def should_shuffle_cards(

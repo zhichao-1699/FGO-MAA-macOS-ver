@@ -22,6 +22,11 @@ from fgo_maa.controllers import (
     select_fgo_window,
 )
 from fgo_maa.domain.plan import BattlePlan, PlanParseError
+from fgo_maa.domain.support_policy import (
+    SupportClass,
+    SupportPolicy,
+    SupportSelectionMode,
+)
 from fgo_maa.engine import (
     FgoRunner,
     RunnerConfig,
@@ -277,6 +282,20 @@ def _cmd_validate_plan(args: argparse.Namespace) -> int:
 
     print(f"Plan OK: {plan.name!r} | party={plan.party} | waves={len(plan.waves)}")
     print(f"Default Card Priority: {plan.default_card_priority.to_fga_string()}")
+    if plan.support is not None:
+        print(
+            f"Support Policy: mode={plan.support.mode.value} "
+            f"class={plan.support.support_class.value} "
+            f"servants={plan.support.servants} ces={plan.support.craft_essences} "
+            f"mlb={plan.support.mlb_only} friends_only={plan.support.friends_only}"
+        )
+    if plan.default_card_options is not None:
+        opt = plan.default_card_options
+        print(
+            f"Default Card Options: servant_prio={opt.use_servant_priority} "
+            f"brave={opt.brave_chain.value} chain={opt.use_chain_priority} "
+            f"rearrange={opt.rearrange_cards} shuffle={opt.shuffle_mode.value}"
+        )
     for wi, wave in enumerate(plan.waves, start=1):
         prio = wave.card_priority.to_fga_string() if wave.card_priority else "(default)"
         print(f"  Wave {wi} [priority={prio}]:")
@@ -284,6 +303,41 @@ def _cmd_validate_plan(args: argparse.Namespace) -> int:
             summary = [a.model_dump(mode="json") for a in turn.actions]
             print(f"    Turn {ti}: {summary}")
     return 0
+
+
+def _build_support_policy_override(
+    args: argparse.Namespace,
+    plan: BattlePlan | None,
+) -> SupportPolicy | None:
+    has_cli_override = any(
+        [
+            args.support_mode is not None,
+            args.support_class is not None,
+            bool(args.support_servant),
+            bool(args.support_ce),
+            args.support_mlb,
+            args.support_friends_only,
+        ]
+    )
+    if not has_cli_override:
+        return plan.support if plan is not None else None
+    base = plan.support if (plan is not None and plan.support is not None) else SupportPolicy()
+    updates: dict[str, object] = {}
+    if args.support_mode is not None:
+        updates["mode"] = SupportSelectionMode(args.support_mode)
+    elif args.support_servant or args.support_ce or args.support_mlb or args.support_friends_only:
+        updates["mode"] = SupportSelectionMode.PREFERRED
+    if args.support_class is not None:
+        updates["support_class"] = SupportClass(args.support_class)
+    if args.support_servant:
+        updates["servants"] = tuple(args.support_servant)
+    if args.support_ce:
+        updates["craft_essences"] = tuple(args.support_ce)
+    if args.support_mlb:
+        updates["mlb_only"] = True
+    if args.support_friends_only:
+        updates["friends_only"] = True
+    return base.model_copy(update=updates)
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -294,13 +348,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
     except PlanParseError as exc:
         print(f"ERROR loading battle plan: {exc}", file=sys.stderr)
         return 1
+    support_policy = _build_support_policy_override(args, plan)
+    support_templates_dir = (
+        Path(args.support_templates_dir).resolve()
+        if args.support_templates_dir
+        else project_root / "assets" / "support_templates"
+    )
 
     if args.dry_check:
         res = load_resource_stack(resource_dirs)
         nodes = res.node_list
         print(
             f"Dry check OK | server={args.server} | bundles={[str(p) for p in resource_dirs]} | "
-            f"nodes={len(nodes)} | plan={plan.name if plan else None}"
+            f"nodes={len(nodes)} | plan={plan.name if plan else None} | "
+            f"support={support_policy.mode.value if support_policy else 'first'}"
         )
         if args.entry not in nodes:
             print(
@@ -321,6 +382,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"Connected ({args.mode}) to "
         f"{picked.window_title if picked else args.address or args.window_id}"
         + (f" | plan={plan.name!r}" if plan else " | mode=M1-basic")
+        + (
+            f" | support={support_policy.mode.value}/{support_policy.support_class.value}"
+            if support_policy
+            else ""
+        )
     )
     runner = FgoRunner(
         RunnerConfig(
@@ -329,6 +395,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             save_draw=args.save_draw,
             max_runs=args.max_runs,
             plan=plan,
+            support_policy=support_policy,
+            support_templates_dir=support_templates_dir,
             skill_confirmation=args.skill_confirm,
         ),
         controller=ctrl,
@@ -444,6 +512,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--plan", help="Path to YAML or .fga/.json battle plan")
     run.add_argument("--fga-cmd", help="Inline FGA AutoSkill command string, e.g. 'a1b14,#,5,#,6'")
+    run.add_argument(
+        "--support-mode",
+        choices=[m.value for m in SupportSelectionMode],
+        help="Override support selection mode (first / preferred / manual)",
+    )
+    run.add_argument(
+        "--support-class",
+        choices=[c.value for c in SupportClass],
+        help="Target support class tab (e.g. caster, archer, all)",
+    )
+    run.add_argument(
+        "--support-servant",
+        action="append",
+        default=[],
+        help="Preferred support servant template name (repeatable)",
+    )
+    run.add_argument(
+        "--support-ce",
+        action="append",
+        default=[],
+        help="Preferred support CE template name (repeatable)",
+    )
+    run.add_argument(
+        "--support-mlb",
+        action="store_true",
+        help="Require MLB (limit-broken) CE on support",
+    )
+    run.add_argument(
+        "--support-friends-only",
+        action="store_true",
+        help="Only pick supports from friends list",
+    )
+    run.add_argument(
+        "--support-templates-dir",
+        help="Directory with servants/ & ces/ templates (default: assets/support_templates)",
+    )
     run.add_argument(
         "--skill-confirm",
         action="store_true",

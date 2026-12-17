@@ -2,6 +2,17 @@
 name: 示例3T周回模板
 notes: 1面放技能+3号位宝具，2面换人+1号位宝具，3面御主加攻+1号位宝具
 default_card_priority: "WB, WA, WQ, B, A, Q, RB, RA, RQ"
+default_card_options:
+  brave_chain: with_np
+  rearrange_cards: true
+  use_chain_priority: false
+  shuffle_mode: none
+support:
+  mode: first
+  support_class: none
+  also_check_all: false
+  mlb_only: false
+  friends_only: false
 fga_command: "a1d1g16,#,x21e14,#,j14"
 extensions:
   teapot: false

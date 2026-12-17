@@ -3,15 +3,20 @@
 > 供新会话主控 Agent 快速接续，无需重扫历史对话。开工前请先读本项目 `AGENTS.md` 与本文件。
 
 ## 1. 当前基线快照
-- **Git 状态**：`main` 分支干净，已同步远端 `git@github.com:zhichao-1699/FGO-automation-from-MAA-framework.git`（基线提交 `0802ccb` 之后补入本交接文档），无残留 `git worktree`。
+- **Git 状态**：`main` 分支干净，无残留 `git worktree`（已完成 M3 全链路开发与提交）。
 - **已完成里程碑**：
   - **M0**：`uv 0.13.17` + Python 3.12.16 + `maafw==6.0.0`（Apple Silicon `arm64`）环境就绪；实机测通 macOS 27.3 下 PlayCover `4.0.0.maa` 三通道，锁定默认通道 **`hybrid`**（ScreenCaptureKit 截屏按 MaaTools `RECT` 裁 28pt 标题栏输出纯 `1280×720` + MaaTools v4 6 字节 `TUCH` 后台触控）。
   - **M1**：`FgoRunner`、`capture`/`crop`/`run` CLI、`assets/interface.json` + `outer_loop.json` + 10 个国服 720p 按钮模板（130/130 跨页识别全绿）；实机 2 把连刷外循环一次通关（`1m43s`, `4 turns`, 零 `ERR`）。
-  - **M2（代码与离线全量通过，待实机剧本验收）**：
-    - `specs/M2-01-battle-plan-and-importers.md`（Codex 实现、主控审阅微调并合入）：`domain/plan.py` + `importers/fga_importer.py` + `importers/yaml_loader.py`
-    - `specs/M2-02-card-planner-and-stage-diff.md`（Codex 实现、主控审阅并合入）：`domain/card_planner.py` + `domain/battle_state.py` + `vision/stage_diff.py`
-    - 主控实现视觉与桥接：`vision/card_parser.py`（HSV 色环 + `assets/resource/server/cn/image/battle/weak.png`）、`agent/battle_actions.py`（3T 回合执行 + 宝具未满 `backup_cards` 兜底）、`engine/runner.py`、`cli.py`（`--plan` / `--fga-cmd` / `validate-plan`）与示例剧本 `scripts/example_3t.yaml`。
-- **全量验证状态**：`.venv/bin/pytest` **181 passed (0 skipped)**，`.venv/bin/ruff check src tests` **All checks passed!**。
+  - **M2（代码与离线全量通过）**：
+    - `specs/M2-01-battle-plan-and-importers.md`（Codex 实现）：`domain/plan.py` + `importers/fga_importer.py` + `importers/yaml_loader.py`
+    - `specs/M2-02-card-planner-and-stage-diff.md`（Codex 实现）：`domain/card_planner.py` + `domain/battle_state.py` + `vision/stage_diff.py`
+    - 主控实现：`vision/card_parser.py`、`agent/battle_actions.py`、`engine/runner.py`、`cli.py`。
+  - **M3（代码与离线全量通过，待实机联调验收）**：
+    - 实机 720p 标定并入库 8 个 M3 模板：`assets/resource/server/cn/image/support/`（`confirm_setup.png`, `friend_icon.png`, BGRA 掩码 `limit_broken.png` & `skill_ten.png`, `scrollbar_top.png`）与 `battle/`（`servant_exist.png`, `support_badge_idle.png`, `support_badge_card.png`）。
+    - `specs/M3-01-support-policy-and-scanner.md`（Codex 实现、主控审阅并加固 `matches_support_policy` 合入）：`domain/support_policy.py` + `vision/support_scanner.py`（含裁左避好友锁、透明掩码匹配、滚动条 4 态判定与 10s 刷新冷却状态机）。
+    - `specs/M3-02-advanced-cards-and-servant-tracker.md`（Codex 实现、主控审阅并修复 2 处助战缓存边界合入）：`domain/card_planner.py`（从者优先/色链/Mighty/EX 链/尾卡重排/洗牌）+ `domain/servant_state.py`（换人/替补/1~2 人减员技能目标偏移/变身与限时变色）+ `vision/servant_tracker.py`。
+    - 主控集成：`agent/support_actions.py`（`FgoM3SupportSelectAction`）、`agent/battle_actions.py`（追踪+减员适配+按需详情页采样+御主洗牌）、`engine/runner.py`、`importers/fga_importer.py`、`cli.py`（`--support-*` 参数）与 `tests/unit/test_m3_integration.py`。
+- **全量验证状态**：`.venv/bin/pytest` **321 passed (0 skipped)**，`.venv/bin/ruff check src tests` **All checks passed!**。
 - **本地未提交但持续复用的目录（均在 `.gitignore`）**：
   - `refs/`：上游只读浅克隆（`MaaFramework`、`FGA`、`MaaAssistantArknights`）
   - `tests/fixtures/`：本机实采的 13 张国服 `1280×720` 实机夹具（`support`、`party`、`battle_idle_01/02`、`battle_cards_01`、`result_bond`、`result_exp`、`drops`、`repeat`、`friend_request`、`ap_refill_01/02`、`terminal`）
@@ -38,11 +43,12 @@
 4. Codex 交回后：主控检查 `git status --short` 白名单 → 通读全部代码/diff → 亲自运行 `pytest` + `ruff` → fast-forward 合入 `main` → `git worktree remove` + `git branch -d` → 审阅发现的小问题由主控直接修好并重测。
 
 ## 4. 下次会话直接接续入口
-1. **入口 A（推荐先做，约 5 分钟）——M2 实机剧本验收**：
-   - 让用户提供一套当前队伍可跑的 2T/3T FGA 剧本串（并确认游戏内是否开启「技能确认」弹窗），执行：
-     `.venv/bin/fgo-maa run --fga-cmd "<剧本串>" --max-runs 2 --save-draw`（开启技能确认则加 `--skill-confirm`），核验技能、切面、宝具与克制选卡实机表现，如坐标/延迟需微调由主控直接校准。
-   - 如顺手遇到**被克（`resist`）**、**技能确认弹窗（`skill_use`）**或**通信重试（`retry`）**画面，可用 `fgo-maa capture` 补齐夹具与模板。
-2. **入口 B——正式启动 Milestone 3（智能助战 + 进阶战斗）**：
-   - **Codex 块级任务 `M3-01`（智能助战策略与行扫描器）**：`domain/support_policy.py` + `vision/support_scanner.py`（行锚定、裁左 15px 避好友锁、从者/礼装/满破星标匹配、滚动条触底判定与 10s 刷新冷却状态机）+ 单元测试；
-   - **Codex 块级任务 `M3-02`（进阶出卡策略与动态从者追踪）**：`domain/card_planner.py` 拓展（从者优先、色链/Mighty/EX 链、尾红重排、洗牌判定）+ `vision/servant_tracker.py`（动态头像条/技能图标/指令卡归属匹配）；
-   - **主控负责**：采集助战/从者/满破礼装模板与夹具、审阅合入 `M3-01/M3-02`、`agent/` 桥接与实机验收。
+1. **入口 A（推荐先做）——M2/M3 实机联调与模板补全**：
+   - 运行一套实机 3T 剧本与智能助战验证：
+     `.venv/bin/fgo-maa run --fga-cmd "<剧本串>" --support-mode preferred --support-class caster --support-friends-only --support-mlb --max-runs 2 --save-draw`
+   - 若需指定具体助战从者/礼装：用 `fgo-maa capture support` + `fgo-maa crop` 将头像/礼装裁入 `assets/support_templates/servants/<name>.png` 与 `ces/<name>.png`，然后传 `--support-servant <name> --support-ce <name>`。
+   - 顺手可补采 `resist.png`、`stun.png`、`retry.png` 模板。
+2. **入口 B——正式启动 Milestone 4（双层扩展生态与效率工具）**：
+   - **Codex 块级任务 `M4-01`（生命周期 Hook 总线 + SQLite 掉落/耗时统计）**：`src/fgo_maa/hooks/` 事件总线与内置 Hook 契约 + `src/fgo_maa/engine/telemetry.py`（SQLite 持久化单局耗时/回合数/掉落/刷本次数查询）；
+   - **Codex 块级任务 `M4-02`（Chaldea/Laplace 导入器）**：`src/fgo_maa/importers/chaldea_importer.py`；
+   - **主控负责**：星见茶壶 Hook（`hooks/teapot.py`）、无限池抽箱 / 礼物盒 / 附加技能升级等按需插件与实机模板采集。

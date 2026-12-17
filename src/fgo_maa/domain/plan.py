@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from .support_policy import SupportPolicy
 
 
 class PlanParseError(ValueError):
@@ -148,6 +150,56 @@ TurnAction = Annotated[
 ]
 
 
+class BraveChainMode(StrEnum):
+    NONE = "none"
+    WITH_NP = "with_np"
+    AVOID = "avoid"
+    ALWAYS = "always"
+
+
+class ChainType(StrEnum):
+    MIGHTY = "mighty"
+    BUSTER = "buster"
+    ARTS = "arts"
+    QUICK = "quick"
+    AVOID = "avoid"
+
+
+class ShuffleMode(StrEnum):
+    NONE = "none"
+    NO_EFFECTIVE = "no_effective"
+    NO_NP_MATCHING = "no_np_matching"
+
+
+DEFAULT_CHAIN_PRIORITY: tuple[ChainType, ...] = (
+    ChainType.MIGHTY,
+    ChainType.ARTS,
+    ChainType.BUSTER,
+    ChainType.QUICK,
+)
+
+
+class AdvancedCardOptions(_FrozenModel):
+    use_servant_priority: bool = False
+    servant_priority: tuple[int, ...] = (1, 2, 3)
+    brave_chain: BraveChainMode = BraveChainMode.NONE
+    use_chain_priority: bool = False
+    chain_priority: tuple[ChainType, ...] = DEFAULT_CHAIN_PRIORITY
+    rearrange_cards: bool = False
+    np_card_types: dict[int, CardType] = Field(default_factory=dict)
+    shuffle_mode: ShuffleMode = ShuffleMode.NONE
+
+    @model_validator(mode="after")
+    def validate_slots(self) -> Self:
+        if len(set(self.servant_priority)) != len(self.servant_priority) or any(
+            slot not in (1, 2, 3) for slot in self.servant_priority
+        ):
+            raise ValueError("servant priority must contain distinct slots between 1 and 3")
+        if any(slot not in (1, 2, 3) for slot in self.np_card_types):
+            raise ValueError("NP color keys must be between 1 and 3")
+        return self
+
+
 class TurnPlan(_FrozenModel):
     actions: tuple[TurnAction, ...] = ()
 
@@ -155,6 +207,7 @@ class TurnPlan(_FrozenModel):
 class WavePlan(_FrozenModel):
     turns: tuple[TurnPlan, ...] = ()
     card_priority: CardPriorityRule | None = None
+    card_options: AdvancedCardOptions | None = None
 
 
 class BattlePlan(_FrozenModel):
@@ -163,6 +216,8 @@ class BattlePlan(_FrozenModel):
     party: int | None = Field(default=None, ge=1, le=15)
     waves: tuple[WavePlan, ...] = ()
     default_card_priority: CardPriorityRule = Field(default_factory=CardPriorityRule)
+    default_card_options: AdvancedCardOptions | None = None
+    support: SupportPolicy | None = None
     extensions: dict[str, Any] = Field(default_factory=dict)
 
     def actions_for(self, wave_index: int, turn_index: int) -> tuple[TurnAction, ...]:
@@ -176,3 +231,22 @@ class BattlePlan(_FrozenModel):
         if 0 <= wave_index < len(self.waves):
             return self.waves[wave_index].card_priority or self.default_card_priority
         return self.default_card_priority
+
+    def card_options_for(self, wave_index: int) -> AdvancedCardOptions | None:
+        if 0 <= wave_index < len(self.waves):
+            return self.waves[wave_index].card_options or self.default_card_options
+        return self.default_card_options
+
+    def needs_servant_tracking(self) -> bool:
+        candidates = [self.default_card_options, *(wave.card_options for wave in self.waves)]
+        for opt in candidates:
+            if opt is None:
+                continue
+            if (
+                opt.use_servant_priority
+                or opt.brave_chain is not BraveChainMode.NONE
+                or opt.use_chain_priority
+                or opt.shuffle_mode is ShuffleMode.NO_NP_MATCHING
+            ):
+                return True
+        return False

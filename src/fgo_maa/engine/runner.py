@@ -22,6 +22,7 @@ from fgo_maa.agent.battle_actions import (
     FgoM2BattleTurnAction,
     FgoM2PickCardsAction,
 )
+from fgo_maa.agent.support_actions import FgoM3SupportSelectAction, SupportSession
 from fgo_maa.controllers import (
     ControllerMode,
     DiscoveredTarget,
@@ -32,6 +33,7 @@ from fgo_maa.controllers import (
     select_fgo_window,
 )
 from fgo_maa.domain.plan import BattlePlan
+from fgo_maa.domain.support_policy import SupportClass, SupportPolicy, SupportSelectionMode
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,8 @@ class RunnerConfig:
     max_runs: int = 1
     allow_refill: bool = False
     plan: BattlePlan | None = None
+    support_policy: SupportPolicy | None = None
+    support_templates_dir: Path | None = None
     skill_confirmation: bool = False
     battle_action_delay_sec: float = 0.35
     extra_override: dict[str, Any] = field(default_factory=dict)
@@ -223,12 +227,21 @@ class _M1RepeatQuotaAction(CustomAction):
         return CustomAction.RunResult(success=bool(ok))
 
 
-def _find_battle_image_dir(resource_dirs: tuple[Path, ...]) -> Path | None:
+def _find_image_subdir(resource_dirs: tuple[Path, ...], subdir: str) -> Path | None:
     for bundle_dir in reversed(resource_dirs):
-        candidate = bundle_dir / "image" / "battle"
+        candidate = bundle_dir / "image" / subdir
         if candidate.exists():
             return candidate
     return None
+
+
+def _needs_smart_support(policy: SupportPolicy | None) -> bool:
+    if policy is None:
+        return False
+    return (
+        policy.mode is not SupportSelectionMode.FIRST
+        or policy.support_class is not SupportClass.NONE
+    )
 
 
 class FgoRunner:
@@ -238,6 +251,7 @@ class FgoRunner:
         self.config = config
         self.stats = RunStats()
         self.battle_session: BattleSession | None = None
+        self.support_session: SupportSession | None = None
 
         config.log_dir.mkdir(parents=True, exist_ok=True)
         Tasker.set_log_dir(config.log_dir)
@@ -255,6 +269,9 @@ class FgoRunner:
     def _increment_turn(self) -> None:
         self.stats.turns_played += 1
 
+    def _set_stop_reason(self, reason: str) -> None:
+        self.stats.stop_reason = reason
+
     def _register_builtin_customs(self) -> None:
         self.resource.register_custom_action(
             "FgoM1TempPickCards",
@@ -263,7 +280,7 @@ class FgoRunner:
         if self.config.plan is not None:
             self.battle_session = BattleSession.from_battle_dir(
                 self.config.plan,
-                battle_image_dir=_find_battle_image_dir(self.config.resource_dirs),
+                battle_image_dir=_find_image_subdir(self.config.resource_dirs, "battle"),
                 action_delay_sec=self.config.battle_action_delay_sec,
                 skill_confirmation=self.config.skill_confirmation,
             )
@@ -276,6 +293,24 @@ class FgoRunner:
                 FgoM2PickCardsAction(
                     self.battle_session,
                     on_turn_complete=self._increment_turn,
+                ),
+            )
+
+        effective_support = self.config.support_policy or (
+            self.config.plan.support if self.config.plan is not None else None
+        )
+        if _needs_smart_support(effective_support):
+            assert effective_support is not None
+            self.support_session = SupportSession.from_dirs(
+                effective_support,
+                support_image_dir=_find_image_subdir(self.config.resource_dirs, "support"),
+                user_templates_dir=self.config.support_templates_dir,
+            )
+            self.resource.register_custom_action(
+                "FgoM3SupportSelect",
+                FgoM3SupportSelectAction(
+                    self.support_session,
+                    on_stop_reason=self._set_stop_reason,
                 ),
             )
 
@@ -298,6 +333,13 @@ class FgoRunner:
         pipeline_override: dict[str, Any] | None = None,
     ) -> bool:
         merged_override: dict[str, Any] = {}
+        if self.support_session is not None:
+            merged_override["Support_SelectFirst"] = {
+                "action": {
+                    "type": "Custom",
+                    "param": {"custom_action": "FgoM3SupportSelect"},
+                }
+            }
         if self.battle_session is not None:
             merged_override["Battle_ClickAttack"] = {
                 "action": {

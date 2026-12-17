@@ -11,8 +11,9 @@ from maa.context import Context
 from maa.custom_action import CustomAction
 
 from fgo_maa.domain.battle_state import BattleState, TurnContext
-from fgo_maa.domain.card_planner import plan_command_cards
+from fgo_maa.domain.card_planner import plan_command_cards, should_shuffle_cards
 from fgo_maa.domain.plan import (
+    AdvancedCardOptions,
     AttackAction,
     BattlePlan,
     CardPriorityRule,
@@ -25,6 +26,7 @@ from fgo_maa.domain.plan import (
     TargetEnemyAction,
 )
 from fgo_maa.vision.card_parser import CommandCardParser
+from fgo_maa.vision.servant_tracker import DynamicServantTracker
 from fgo_maa.vision.stage_diff import StageChangeDetector
 
 logger = logging.getLogger(__name__)
@@ -102,6 +104,16 @@ class BattleCoords720p:
     SKILL_CONFIRM_OK: tuple[int, int] = (840, 425)
     SPEEDUP_DISMISS: tuple[int, int] = (1130, 470)
 
+    SERVANT_OPEN_DETAILS: dict[int, tuple[int, int]] = {
+        1: (162, 405),
+        2: (480, 405),
+        3: (797, 405),
+    }
+    SERVANT_DETAILS_INFO_TAB: tuple[int, int] = (310, 55)
+    SERVANT_DETAILS_CLOSE: tuple[int, int] = (1130, 470)
+    ATTACK_BACK_BUTTON: tuple[int, int] = (1200, 685)
+    BATTLE_ATTACK_BUTTON: tuple[int, int] = (1135, 605)
+
 
 @dataclass
 class BattleSession:
@@ -111,12 +123,16 @@ class BattleSession:
     card_parser: CommandCardParser
     state: BattleState = field(init=False)
     stage_detector: StageChangeDetector = field(default_factory=StageChangeDetector)
+    servant_tracker: DynamicServantTracker = field(default_factory=DynamicServantTracker)
     current_turn: TurnContext | None = None
     pending_attack: AttackAction | None = None
     action_delay_sec: float = 0.35
     idle_poll_interval_sec: float = 0.45
     idle_wait_timeout_sec: float = 18.0
     skill_confirmation: bool = False
+    enable_details_capture: bool = False
+    shuffle_master_skill: int = 3
+    shuffled_this_run: bool = False
 
     def __post_init__(self) -> None:
         self.state = BattleState(self.plan)
@@ -125,8 +141,10 @@ class BattleSession:
     def reset_for_new_run(self) -> None:
         self.state.reset(reset_skill_confirmation=False)
         self.stage_detector.reset()
+        self.servant_tracker.reset_for_new_run(clear_templates=False)
         self.current_turn = None
         self.pending_attack = None
+        self.shuffled_this_run = False
 
     @classmethod
     def from_battle_dir(
@@ -138,19 +156,30 @@ class BattleSession:
         idle_poll_interval_sec: float = 0.45,
         idle_wait_timeout_sec: float = 18.0,
         skill_confirmation: bool = False,
+        enable_details_capture: bool | None = None,
+        shuffle_master_skill: int = 3,
     ) -> BattleSession:
         parser = CommandCardParser(
             weak_template=battle_image_dir / "weak.png" if battle_image_dir else None,
             resist_template=battle_image_dir / "resist.png" if battle_image_dir else None,
             stun_template=battle_image_dir / "stun.png" if battle_image_dir else None,
         )
+        tracker = DynamicServantTracker.from_battle_dir(battle_image_dir)
+        details_flag = (
+            plan.needs_servant_tracking()
+            if enable_details_capture is None
+            else enable_details_capture
+        )
         return cls(
             plan=plan,
             card_parser=parser,
+            servant_tracker=tracker,
             action_delay_sec=action_delay_sec,
             idle_poll_interval_sec=idle_poll_interval_sec,
             idle_wait_timeout_sec=idle_wait_timeout_sec,
             skill_confirmation=skill_confirmation,
+            enable_details_capture=details_flag,
+            shuffle_master_skill=shuffle_master_skill,
         )
 
 
@@ -200,8 +229,30 @@ class FgoM2BattleTurnAction(CustomAction):
         if target is SkillTarget.TRANSFORM:
             time.sleep(max(self._session.action_delay_sec, 1.0))
             return True
-        pos = BattleCoords720p.SKILL_TARGETS[target]
+        resolved = self._session.servant_tracker.state.resolve_skill_target(target)
+        pos = BattleCoords720p.SKILL_TARGETS[resolved]
         return _click(context, pos, self._session.action_delay_sec)
+
+    def _capture_details_face_cards(self, context: Context, slots: tuple[int, ...]) -> None:
+        delay = self._session.action_delay_sec
+        for slot in slots:
+            _click(context, BattleCoords720p.SERVANT_OPEN_DETAILS[slot], delay)
+            _click(context, BattleCoords720p.SERVANT_DETAILS_INFO_TAB, max(delay, 0.45))
+            details_img = _screencap_fresh(context)
+            if (
+                details_img is not None
+                and details_img.shape[0] >= 240
+                and details_img.shape[1] >= 360
+            ):
+                self._session.servant_tracker.register_face_card_from_details(slot, details_img)
+            _click(context, BattleCoords720p.SERVANT_DETAILS_CLOSE, delay)
+
+    def _observe_field(self, context: Context, img) -> None:
+        if img is None or img.ndim != 3 or img.shape[0] < 700 or img.shape[1] < 1260:
+            return
+        obs = self._session.servant_tracker.observe_battle_idle(img)
+        if self._session.enable_details_capture and obs.needs_face_capture:
+            self._capture_details_face_cards(context, obs.needs_face_capture)
 
     def _execute_action(self, context: Context, action) -> AttackAction | None:
         delay = self._session.action_delay_sec
@@ -222,6 +273,10 @@ class FgoM2BattleTurnAction(CustomAction):
                 timeout_sec=self._session.idle_wait_timeout_sec,
                 poll_interval_sec=self._session.idle_poll_interval_sec,
             )
+            if SkillTarget.TRANSFORM in action.targets:
+                fresh = _screencap_fresh(context)
+                if fresh is not None and fresh.shape[0] >= 700 and fresh.shape[1] >= 1260:
+                    self._session.servant_tracker.record_transformation(action.servant, fresh)
             return None
 
         if isinstance(action, MasterSkillAction):
@@ -252,6 +307,8 @@ class FgoM2BattleTurnAction(CustomAction):
                 timeout_sec=max(self._session.idle_wait_timeout_sec, 20.0),
                 poll_interval_sec=self._session.idle_poll_interval_sec,
             )
+            self._session.servant_tracker.state.apply_order_change(action.starting, action.sub)
+            self._observe_field(context, _screencap_fresh(context))
             return None
 
         if isinstance(action, CommandSpellAction):
@@ -282,6 +339,9 @@ class FgoM2BattleTurnAction(CustomAction):
 
         stage_res = self._session.stage_detector.check_and_update(img)
         turn_ctx = self._session.state.begin_turn(stage_changed=stage_res.changed)
+        if turn_ctx.total_turn > 1:
+            self._session.servant_tracker.state.advance_turn()
+        self._observe_field(context, img)
         logger.info(
             "Battle turn start | wave=%d turn=%d total=%d stage_changed=%s (sim=%.3f) actions=%d",
             turn_ctx.wave_index + 1,
@@ -316,18 +376,73 @@ class FgoM2PickCardsAction(CustomAction):
         self._session = session
         self._on_turn_complete = on_turn_complete
 
+    def _resolve_card_options(self) -> AdvancedCardOptions | None:
+        base = (
+            self._session.current_turn.card_options
+            if self._session.current_turn is not None
+            else self._session.plan.default_card_options
+        )
+        if base is None:
+            return None
+        tracked_np_types = self._session.servant_tracker.state.effective_np_card_types()
+        if not tracked_np_types:
+            return base
+        merged_np_types = {**tracked_np_types, **base.np_card_types}
+        return base.model_copy(update={"np_card_types": merged_np_types})
+
+    def _perform_shuffle(self, context: Context):
+        delay = self._session.action_delay_sec
+        logger.info("Triggering Master card shuffle (skill %d)", self._session.shuffle_master_skill)
+        _click(context, BattleCoords720p.ATTACK_BACK_BUTTON, delay)
+        _wait_battle_idle(
+            context,
+            timeout_sec=self._session.idle_wait_timeout_sec,
+            poll_interval_sec=self._session.idle_poll_interval_sec,
+            speedup_tap=False,
+        )
+        _click(context, BattleCoords720p.MASTER_SKILL_TOGGLE, delay)
+        _click(context, BattleCoords720p.MASTER_SKILLS[self._session.shuffle_master_skill], delay)
+        if self._session.state.skill_confirmation:
+            _click(context, BattleCoords720p.SKILL_CONFIRM_OK, delay)
+        _click(context, BattleCoords720p.SPEEDUP_DISMISS, delay)
+        _wait_battle_idle(
+            context,
+            timeout_sec=self._session.idle_wait_timeout_sec,
+            poll_interval_sec=self._session.idle_poll_interval_sec,
+        )
+        _click(context, BattleCoords720p.BATTLE_ATTACK_BUTTON, max(delay, 1.0))
+        return _screencap_fresh(context)
+
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         img = _screencap_fresh(context)
         if img is None:
             return CustomAction.RunResult(success=False)
 
         cards = self._session.card_parser.parse(img)
+        if img.ndim == 3 and img.shape[0] >= 600 and img.shape[1] >= 1260:
+            cards = self._session.servant_tracker.assign_card_owners(img, cards)
+
+        options = self._resolve_card_options()
+        if (
+            options is not None
+            and not self._session.shuffled_this_run
+            and should_shuffle_cards(cards, options.shuffle_mode, self._session.pending_attack)
+        ):
+            self._session.shuffled_this_run = True
+            new_img = self._perform_shuffle(context)
+            if new_img is not None:
+                cards = self._session.card_parser.parse(new_img)
+                if new_img.ndim == 3 and new_img.shape[0] >= 600 and new_img.shape[1] >= 1260:
+                    cards = self._session.servant_tracker.assign_card_owners(new_img, cards)
+
         priority = (
             self._session.current_turn.card_priority
             if self._session.current_turn is not None
             else CardPriorityRule()
         )
-        selection = plan_command_cards(cards, priority, self._session.pending_attack)
+        selection = plan_command_cards(
+            cards, priority, self._session.pending_attack, options=options
+        )
         logger.info(
             "Card selection | picks=%s backup=%s",
             [(p.kind, p.slot) for p in selection.picks],

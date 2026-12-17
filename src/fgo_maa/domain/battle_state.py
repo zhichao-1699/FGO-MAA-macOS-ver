@@ -2,7 +2,7 @@
 
 from pydantic import BaseModel, ConfigDict
 
-from .plan import BattlePlan, CardPriorityRule, TurnAction
+from .plan import AdvancedCardOptions, BattlePlan, CardPriorityRule, TurnAction
 
 
 class TurnContext(BaseModel):
@@ -13,6 +13,7 @@ class TurnContext(BaseModel):
     total_turn: int
     actions: tuple[TurnAction, ...]
     card_priority: CardPriorityRule
+    card_options: AdvancedCardOptions | None = None
 
 
 class BattleState:
@@ -34,6 +35,7 @@ class BattleState:
             total_turn=self.total_turn,
             actions=self.plan.actions_for(self.wave_index, self.turn_in_wave),
             card_priority=self.plan.card_priority_for(self.wave_index),
+            card_options=self.plan.card_options_for(self.wave_index),
         )
 
     def reset(self, *, reset_skill_confirmation: bool = False) -> None:
