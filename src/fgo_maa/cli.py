@@ -34,6 +34,7 @@ from fgo_maa.domain.refill_policy import AppleKind, RefillPolicy
 from fgo_maa.domain.support_policy import (
     MlbFilterMode,
     SupportClass,
+    SupportFallbackMode,
     SupportPolicy,
     SupportSelectionMode,
 )
@@ -397,6 +398,8 @@ def _build_support_policy_override(
     support_min_np = getattr(args, "support_min_np", None)
     support_min_class_score = getattr(args, "support_min_class_score", None)
     support_min_append = getattr(args, "support_min_append", None)
+    support_fallback = getattr(args, "support_fallback", None)
+    support_swipes = getattr(args, "support_swipes", None)
 
     has_cli_override = any(
         [
@@ -413,6 +416,8 @@ def _build_support_policy_override(
             support_min_np is not None,
             support_min_class_score is not None,
             support_min_append is not None,
+            support_fallback is not None,
+            support_swipes is not None,
         ]
     )
     if not has_cli_override:
@@ -468,6 +473,10 @@ def _build_support_policy_override(
         if len(vals) != 5:
             raise PlanParseError("--support-min-append must have exactly 5 comma-separated ints")
         updates["min_append_levels"] = vals
+    if support_fallback is not None:
+        updates["fallback"] = SupportFallbackMode(support_fallback)
+    if support_swipes is not None:
+        updates["swipes_per_update"] = int(support_swipes)
     return SupportPolicy.model_validate({**base.model_dump(), **updates})
 
 
@@ -1001,7 +1010,17 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--support-friends-only",
         action="store_true",
-        help="Only pick supports from friends list",
+        help="Only pick supports from friends list (off by default; friends still preferred first)",
+    )
+    run.add_argument(
+        "--support-fallback",
+        choices=[m.value for m in SupportFallbackMode],
+        help="Action if no matching support is found after refreshes (default: manual)",
+    )
+    run.add_argument(
+        "--support-swipes",
+        type=int,
+        help="Max downward swipes per refresh pass (default: 18; stops early at list bottom)",
     )
     run.add_argument(
         "--support-templates-dir",

@@ -1,12 +1,13 @@
 """Optional Apple Vision OCR behind a controller-independent protocol."""
 
+import hashlib
 import json
 import logging
+import os
 import subprocess
 import sys
 import tempfile
 import threading
-import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -81,16 +82,22 @@ class AppleVisionOcrEngine:
         self._lock = threading.Lock()
 
     def _compile(self) -> Path:
-        if self._binary is None:
-            self._directory = tempfile.TemporaryDirectory(prefix="fgo-vision-")
-            weakref.finalize(self, self._directory.cleanup)
-            directory = Path(self._directory.name)
+        if self._binary is not None and self._binary.is_file():
+            return self._binary
+        digest = hashlib.sha256(_VISION_SOURCE.encode("utf-8")).hexdigest()[:12]
+        cached_binary = Path(tempfile.gettempdir()) / f"fgo-maa-vision-ocr-{digest}"
+        if cached_binary.is_file() and os.access(cached_binary, os.X_OK):
+            self._binary = cached_binary
+            return self._binary
+        with tempfile.TemporaryDirectory(prefix="fgo-vision-build-") as tmp_dir:
+            directory = Path(tmp_dir)
             source = directory / "ocr.m"
             source.write_text(_VISION_SOURCE, encoding="utf-8")
-            binary = directory / "ocr"
+            staged = directory / "ocr"
             subprocess.run(
                 [
                     "clang",
+                    "-O2",
                     "-fobjc-arc",
                     "-framework",
                     "Foundation",
@@ -98,13 +105,17 @@ class AppleVisionOcrEngine:
                     "Vision",
                     str(source),
                     "-o",
-                    str(binary),
+                    str(staged),
                 ],
                 capture_output=True,
                 check=True,
                 timeout=60,
             )
-            self._binary = binary
+            tmp_target = cached_binary.with_suffix(f".tmp.{os.getpid()}")
+            tmp_target.write_bytes(staged.read_bytes())
+            tmp_target.chmod(0o755)
+            os.replace(tmp_target, cached_binary)
+        self._binary = cached_binary
         return self._binary
 
     def recognize(self, image_bgr: np.ndarray) -> tuple[OcrBox, ...]:

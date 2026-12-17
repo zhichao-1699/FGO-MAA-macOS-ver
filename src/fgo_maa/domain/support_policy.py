@@ -77,10 +77,10 @@ class SupportPolicy(BaseModel):
 
     friends_only: bool = False
     skill_max: tuple[bool, bool, bool] = (False, False, False)
-    swipes_per_update: int = Field(default=6, ge=0, le=30)
+    swipes_per_update: int = Field(default=18, ge=0, le=30)
     max_updates: int = Field(default=3, ge=0, le=30)
     refresh_cooldown_sec: float = Field(default=10.0, ge=0.0, le=60.0)
-    fallback: SupportFallbackMode = SupportFallbackMode.FIRST
+    fallback: SupportFallbackMode = SupportFallbackMode.MANUAL
     min_np_level: int = Field(default=1, ge=1, le=5)
     min_servant_level: int = Field(default=1, ge=1, le=120)
     append_skill_max: tuple[bool, bool, bool, bool, bool] = (False,) * 5
@@ -278,9 +278,16 @@ class SupportSelectionStateMachine:
             and not any(row.is_friend for row in snapshot.rows)
         )
         if not snapshot.no_supports_found and not no_more_friends:
-            for row in snapshot.rows:
-                if matches_support_policy(row, self.policy):
-                    return SupportDecision(kind=SupportActionKind.SELECT_ROW, row=row)
+            matching_rows = [
+                row for row in snapshot.rows if matches_support_policy(row, self.policy)
+            ]
+            if matching_rows:
+                # Non-friends are allowed when friends_only=False; prefer friends if both match.
+                best = min(
+                    matching_rows,
+                    key=lambda r: (not r.is_friend, -r.servant_score, r.row_index),
+                )
+                return SupportDecision(kind=SupportActionKind.SELECT_ROW, row=best)
             if (
                 snapshot.scrollbar in (ScrollbarState.TOP, ScrollbarState.MOVED)
                 and self.swipes_in_current_pass < self.policy.swipes_per_update

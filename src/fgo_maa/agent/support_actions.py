@@ -8,10 +8,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 from maa.context import Context
 from maa.custom_action import CustomAction
 
 from fgo_maa.domain.support_policy import (
+    ScrollbarState,
     SupportActionKind,
     SupportClass,
     SupportPolicy,
@@ -45,9 +47,9 @@ class SupportCoords720p:
 
     REFRESH_BUTTON: tuple[int, int] = (930, 130)
     REFRESH_CONFIRM_YES: tuple[int, int] = (740, 555)
-    SCROLL_SWIPE_START: tuple[int, int] = (510, 580)
-    SCROLL_SWIPE_END: tuple[int, int] = (510, 220)
-    SCROLL_DURATION_MS: int = 450
+    SCROLL_SWIPE_START: tuple[int, int] = (510, 610)
+    SCROLL_SWIPE_END: tuple[int, int] = (510, 175)
+    SCROLL_DURATION_MS: int = 500
     SCROLL_TOP_CLICK: tuple[int, int] = (1255, 195)
     FIRST_SUPPORT_FALLBACK: tuple[int, int] = (510, 290)
 
@@ -197,7 +199,9 @@ class FgoM3SupportSelectAction(CustomAction):
         if not self._select_initial_class(context):
             return CustomAction.RunResult(success=False)
 
-        for _ in range(self._session.max_iterations):
+        prev_list_crop: np.ndarray | None = None
+        last_was_scroll = False
+        for step in range(self._session.max_iterations):
             img = _screencap_fresh(context)
             if img is None:
                 return CustomAction.RunResult(success=False)
@@ -208,8 +212,35 @@ class FgoM3SupportSelectAction(CustomAction):
                 ce_templates=self._session.ce_templates,
                 enable_ocr=_policy_needs_ocr(self._session.policy),
             )
+            cur_list_crop = img[185:690, 60:1180]
+            if (
+                last_was_scroll
+                and prev_list_crop is not None
+                and cur_list_crop.size
+                and prev_list_crop.shape == cur_list_crop.shape
+            ):
+                diff = np.abs(
+                    cur_list_crop.astype(np.float32) - prev_list_crop.astype(np.float32)
+                )
+                if float(diff.mean()) < 2.5:
+                    snapshot = snapshot.model_copy(update={"scrollbar": ScrollbarState.BOTTOM})
+            prev_list_crop = cur_list_crop.copy()
+            last_was_scroll = False
+
             now = self._session.clock()
             decision = self._session.state_machine.decide(snapshot, now=now)
+            row_brief = [
+                f"{r.servant_name or r.matched_servant or '?'}"
+                f"(lv={r.servant_level},np={r.np_level},cs={r.class_score},"
+                f"mlb={r.is_mlb},fr={r.is_friend})"
+                for r in snapshot.rows
+            ]
+            print(
+                f"  [Support #{step + 1}] rows={row_brief} "
+                f"bar={snapshot.scrollbar.value} -> {decision.kind.value}"
+                + (f" ({decision.reason})" if decision.reason else ""),
+                flush=True,
+            )
             logger.info(
                 "Support decision | kind=%s rows=%d scrollbar=%s wait=%.2fs reason=%s",
                 decision.kind.value,
@@ -243,6 +274,7 @@ class FgoM3SupportSelectAction(CustomAction):
                     return CustomAction.RunResult(success=False)
                 if self._session.scroll_settle_sec > 0:
                     self._session.sleeper(self._session.scroll_settle_sec)
+                last_was_scroll = True
                 continue
 
             if decision.kind is SupportActionKind.SWITCH_CLASS and decision.target_class:

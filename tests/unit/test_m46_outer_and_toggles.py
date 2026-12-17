@@ -474,3 +474,55 @@ def test_cli_m46_flags_and_dry_check(capsys) -> None:
     assert "Dry check OK" in out
     assert "bond9=True" in out
     assert "storm_pod=off" in out
+
+
+def test_support_prefers_friend_when_friends_only_is_false_and_allows_non_friend() -> None:
+    from fgo_maa.domain.support_policy import (
+        ScrollbarState,
+        SupportActionKind,
+        SupportFallbackMode,
+        SupportPolicy,
+        SupportRowCandidate,
+        SupportScreenSnapshot,
+        SupportSelectionMode,
+        SupportSelectionStateMachine,
+    )
+
+    policy = SupportPolicy(
+        mode=SupportSelectionMode.PREFERRED,
+        servant_names=("Archetype: Earth",),
+        friends_only=False,
+    )
+    assert policy.swipes_per_update == 18
+    assert policy.fallback is SupportFallbackMode.MANUAL
+    sm = SupportSelectionStateMachine(policy)
+
+    non_friend = SupportRowCandidate(
+        row_index=0,
+        click_point=(510, 270),
+        row_box=(48, 180, 1145, 185),
+        servant_name="Archetype: Earth",
+        is_friend=False,
+    )
+    friend = SupportRowCandidate(
+        row_index=1,
+        click_point=(510, 470),
+        row_box=(48, 380, 1145, 185),
+        servant_name="Archetype: Earth",
+        is_friend=True,
+    )
+    # Both match -> prefer friend row even though non-friend appeared first
+    dec1 = sm.decide(
+        SupportScreenSnapshot(rows=(non_friend, friend), scrollbar=ScrollbarState.TOP),
+        now=0.0,
+    )
+    assert dec1.kind is SupportActionKind.SELECT_ROW
+    assert dec1.row == friend
+
+    # Only non-friend matches -> still select non-friend without blocking
+    dec2 = sm.decide(
+        SupportScreenSnapshot(rows=(non_friend,), scrollbar=ScrollbarState.TOP),
+        now=0.0,
+    )
+    assert dec2.kind is SupportActionKind.SELECT_ROW
+    assert dec2.row == non_friend
