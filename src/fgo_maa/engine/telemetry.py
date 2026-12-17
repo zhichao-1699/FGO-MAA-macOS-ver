@@ -3,6 +3,7 @@
 import json
 import math
 import sqlite3
+import threading
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -106,7 +107,8 @@ class TelemetryStore:
         path = str(db_path)
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(path)
+        self._lock = threading.RLock()
+        self._connection = sqlite3.connect(path, check_same_thread=False)
         self._connection.row_factory = sqlite3.Row
         self._connection.execute("PRAGMA foreign_keys = ON")
         if path != ":memory:":
@@ -144,7 +146,8 @@ class TelemetryStore:
         self.close()
 
     def close(self) -> None:
-        self._connection.close()
+        with self._lock:
+            self._connection.close()
 
     def start_session(
         self,
@@ -156,7 +159,7 @@ class TelemetryStore:
         metadata: Mapping[str, Any] | None = None,
     ) -> str:
         session_id = uuid4().hex[:12] if session_id is None else session_id
-        with self._connection:
+        with self._lock, self._connection:
             self._connection.execute(
                 "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -180,7 +183,7 @@ class TelemetryStore:
         status: str = "completed",
         stop_reason: str = "",
     ) -> None:
-        with self._connection:
+        with self._lock, self._connection:
             cursor = self._connection.execute(
                 "UPDATE sessions SET status = ?, stop_reason = ?, finished_at = ? "
                 "WHERE session_id = ?",
@@ -208,55 +211,58 @@ class TelemetryStore:
             raise ValueError("duration_sec must be finite and >= 0")
         if turns < 0 or waves < 0 or ap_spent < 0:
             raise ValueError("turns, waves and ap_spent must be >= 0")
-        self.get_session(session_id)
-        parsed = tuple(
-            drop
-            if isinstance(drop, DropItemRecord)
-            else DropItemRecord(item_name=drop[0], count=drop[1])
-            for drop in drops
-        )
-        with self._connection:
-            cursor = self._connection.execute(
-                "INSERT INTO runs (session_id, run_index, duration_sec, turns, waves, ap_spent, "
-                "teapot_used, status, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    session_id,
-                    run_index,
-                    duration_sec,
-                    turns,
-                    waves,
-                    ap_spent,
-                    teapot_used,
-                    status,
-                    _now(),
-                ),
+        with self._lock:
+            self.get_session(session_id)
+            parsed = tuple(
+                drop
+                if isinstance(drop, DropItemRecord)
+                else DropItemRecord(item_name=drop[0], count=drop[1])
+                for drop in drops
             )
-            run_id = cursor.lastrowid
-            assert run_id is not None
-            self._connection.executemany(
-                "INSERT INTO drops (run_id, item_name, count) VALUES (?, ?, ?)",
-                [(run_id, drop.item_name, drop.count) for drop in parsed],
-            )
-        return run_id
+            with self._connection:
+                cursor = self._connection.execute(
+                    "INSERT INTO runs (session_id, run_index, duration_sec, turns, waves, "
+                    "ap_spent, teapot_used, status, recorded_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        session_id,
+                        run_index,
+                        duration_sec,
+                        turns,
+                        waves,
+                        ap_spent,
+                        teapot_used,
+                        status,
+                        _now(),
+                    ),
+                )
+                run_id = cursor.lastrowid
+                assert run_id is not None
+                self._connection.executemany(
+                    "INSERT INTO drops (run_id, item_name, count) VALUES (?, ?, ?)",
+                    [(run_id, drop.item_name, drop.count) for drop in parsed],
+                )
+            return run_id
 
     def list_runs(self, session_id: str) -> tuple[RunRecord, ...]:
-        rows = self._connection.execute(
-            "SELECT id AS run_id, * FROM runs WHERE session_id = ? ORDER BY run_index, id",
-            (session_id,),
-        ).fetchall()
-        return tuple(
-            RunRecord(
-                **dict(row),
-                drops=tuple(
-                    DropItemRecord(**dict(drop))
-                    for drop in self._connection.execute(
-                        "SELECT item_name, count FROM drops WHERE run_id = ? ORDER BY id",
-                        (row["run_id"],),
-                    )
-                ),
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT id AS run_id, * FROM runs WHERE session_id = ? ORDER BY run_index, id",
+                (session_id,),
+            ).fetchall()
+            return tuple(
+                RunRecord(
+                    **dict(row),
+                    drops=tuple(
+                        DropItemRecord(**dict(drop))
+                        for drop in self._connection.execute(
+                            "SELECT item_name, count FROM drops WHERE run_id = ? ORDER BY id",
+                            (row["run_id"],),
+                        )
+                    ),
+                )
+                for row in rows
             )
-            for row in rows
-        )
 
     @staticmethod
     def _session(row: sqlite3.Row) -> SessionRecord:
@@ -265,17 +271,19 @@ class TelemetryStore:
         return SessionRecord(**values)
 
     def get_session(self, session_id: str) -> SessionRecord:
-        row = self._connection.execute(
-            "SELECT * FROM sessions WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
         if row is None:
             raise KeyError(session_id)
         return self._session(row)
 
     def get_session_summary(self, session_id: str) -> SessionSummary:
-        session = self.get_session(session_id)
-        runs = self.list_runs(session_id)
+        with self._lock:
+            session = self.get_session(session_id)
+            runs = self.list_runs(session_id)
         durations = [run.duration_sec for run in runs if run.status == "completed"]
         totals = _drop_totals(runs)
         return SessionSummary(
@@ -298,17 +306,17 @@ class TelemetryStore:
     def list_recent_sessions(self, *, limit: int = 20) -> tuple[SessionRecord, ...]:
         if limit < 0:
             raise ValueError("limit must be >= 0")
-        return tuple(
-            self._session(row)
-            for row in self._connection.execute(
+        with self._lock:
+            rows = self._connection.execute(
                 "SELECT * FROM sessions ORDER BY rowid DESC LIMIT ?",
                 (limit,),
-            )
-        )
+            ).fetchall()
+        return tuple(self._session(row) for row in rows)
 
     def get_global_stats(self) -> GlobalStats:
-        sessions = self._connection.execute("SELECT session_id FROM sessions").fetchall()
-        runs = tuple(run for row in sessions for run in self.list_runs(row["session_id"]))
+        with self._lock:
+            sessions = self._connection.execute("SELECT session_id FROM sessions").fetchall()
+            runs = tuple(run for row in sessions for run in self.list_runs(row["session_id"]))
         durations = [run.duration_sec for run in runs if run.status == "completed"]
         return GlobalStats(
             total_sessions=len(sessions),

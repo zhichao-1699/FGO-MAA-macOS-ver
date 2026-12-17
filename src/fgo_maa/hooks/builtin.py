@@ -79,6 +79,7 @@ class TelemetryHook:
                     status=payload.get("status", "completed"),
                     drops=[*self._drops, *_parse_drops(payload.get("drops", ()))],
                 )
+                self._reset_run(event.timestamp)
             case HookEventType.SESSION_END:
                 if self.active_session_id:
                     self.store.finish_session(
