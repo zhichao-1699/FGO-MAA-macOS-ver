@@ -179,6 +179,36 @@ def test_party_carousel_waits_for_teapot_frame_and_avoids_bug08() -> None:
     assert len(clicks) == 1
 
 
+@pytest.mark.skipif(
+    not (FIXTURES_DIR / "party/party_item_dialog_01.png").is_file()
+    or not (FIXTURES_DIR / "party/party_01.png").is_file(),
+    reason="Real party item dialog fixture unavailable",
+)
+def test_party_multi_item_dialog_req10_sets_both_and_closes() -> None:
+    """REQ-10: Clicking bottom slot opens '道具自动使用设定' popup; configure both and close."""
+    party_frame = cv2.imread(str(FIXTURES_DIR / "party/party_01.png"))
+    dialog_frame = cv2.imread(str(FIXTURES_DIR / "party/party_item_dialog_01.png"))
+    assert party_frame is not None and dialog_frame is not None
+
+    hook = TeapotHook.from_outer_dir(
+        OUTER_DIR,
+        teapot_mode=ToggleMode.ON,
+        storm_pod_mode=ToggleMode.OFF,
+        max_teapots=1,
+    )
+    frames = iter([party_frame, dialog_frame])
+    clicks: list[tuple[int, int]] = []
+    res = hook.ensure_party_toggles(
+        screencap_fn=lambda: next(frames, dialog_frame),
+        click_fn=lambda x, y: (clicks.append((x, y)) or True),
+        sleeper=lambda _: None,
+    )
+    assert res == {"teapot": True, "storm_pod": False}
+    # 1) click bottom slot to open dialog, 2) toggle storm pod OFF, 3) toggle teapot ON, 4) close
+    assert len(clicks) == 4
+    assert clicks[-1] == (636, 567)
+
+
 # ---------------------------------------------------------------------------
 # 2. BUG-01 + BUG-04 + BUG-05 + REQ-08: Repeat close, start-on-repeat, first-clear, waves
 # ---------------------------------------------------------------------------

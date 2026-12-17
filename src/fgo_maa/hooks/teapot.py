@@ -29,6 +29,8 @@ class TeapotCoords720p:
     TOGGLE_BUTTON: tuple[int, int] = (883, 678)
     TOGGLE_ROI: tuple[int, int, int, int] = (848, 644, 72, 68)
     PARTY_CAROUSEL_ROI: tuple[int, int, int, int] = (640, 635, 320, 85)
+    PARTY_DIALOG_TOGGLES_ROI: tuple[int, int, int, int] = (400, 320, 500, 140)
+    PARTY_DIALOG_CLOSE_BUTTON: tuple[int, int] = (636, 567)
     REPEAT_TOGGLES_ROI: tuple[int, int, int, int] = (400, 425, 500, 95)
 
 
@@ -343,6 +345,24 @@ class TeapotHook:
         self.current_run_armed = False
         return False
 
+    def _detect_dual_dialog(self, frame_bgr: np.ndarray) -> tuple[ToggleDetection, ToggleDetection]:
+        roi = TeapotCoords720p.PARTY_DIALOG_TOGGLES_ROI
+        det_st = detect_item_toggle(
+            frame_bgr,
+            search_roi=roi,
+            icon_template=self.storm_pod_icon_template,
+            on_template=self.on_template,
+            off_template=self.off_template,
+        )
+        det_tp = detect_item_toggle(
+            frame_bgr,
+            search_roi=roi,
+            icon_template=self.teapot_icon_template,
+            on_template=self.on_template,
+            off_template=self.off_template,
+        )
+        return det_st, det_tp
+
     def ensure_party_toggles(
         self,
         *,
@@ -351,42 +371,127 @@ class TeapotHook:
         sleeper: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> dict[str, bool]:
-        """Handle Party bottom carousel slot for both Teapot and Storm Pod."""
+        """Handle Party bottom toggle slot and multi-item '道具自动使用设定' popup (REQ-10)."""
         desired_teapot = self._desired_state(self.teapot_mode, has_quota=self.has_quota)
         desired_storm = self._desired_state(
             self.storm_pod_mode, has_quota=self.has_storm_pod_quota
         )
-        pending: dict[str, tuple[bool, np.ndarray | None]] = {}
-        if desired_teapot is not None:
-            pending["teapot"] = (desired_teapot, self.teapot_icon_template)
-        if desired_storm is not None:
-            pending["storm_pod"] = (desired_storm, self.storm_pod_icon_template)
-
         result = {"teapot": False, "storm_pod": False}
-        if not pending:
+        if desired_teapot is None and desired_storm is None:
             self.current_run_armed = False
             self.current_run_storm_pod_armed = False
             return result
 
         # If teapot icon template is absent, fall back to legacy single-frame check for teapot.
-        if "teapot" in pending and self.teapot_icon_template is None:
+        if (
+            desired_teapot is not None
+            and desired_storm is None
+            and self.teapot_icon_template is None
+        ):
             frame = screencap_fn()
             if frame is not None:
                 result["teapot"] = self.ensure_teapot_state(frame, click_fn=click_fn)
-            pending.pop("teapot", None)
-            if not pending:
+            return result
+
+        frame = screencap_fn()
+        if frame is None:
+            return result
+
+        # 1) Check if the multi-item '道具自动使用设定' popup is already open.
+        det_st, det_tp = self._detect_dual_dialog(frame)
+        if det_st.found or det_tp.found:
+            if desired_storm is not None:
+                result["storm_pod"] = self._apply_toggle(
+                    "Storm Pod", det_st, desired_storm, click_fn=click_fn
+                )
+            if desired_teapot is not None:
+                result["teapot"] = self._apply_toggle(
+                    "Starlight Teapot", det_tp, desired_teapot, click_fn=click_fn
+                )
+            click_fn(*TeapotCoords720p.PARTY_DIALOG_CLOSE_BUTTON)
+            self.current_run_armed = result["teapot"]
+            self.current_run_storm_pod_armed = result["storm_pod"]
+            return result
+
+        # 2) Inspect Party bottom slot. In multi-item quests, clicking the bottom slot opens
+        # the '道具自动使用设定' popup where both Storm Pod and Teapot can be configured together.
+        bottom_tp = detect_item_toggle(
+            frame,
+            search_roi=TeapotCoords720p.PARTY_CAROUSEL_ROI,
+            icon_template=self.teapot_icon_template,
+            on_template=self.on_template,
+            off_template=self.off_template,
+        )
+        bottom_st = detect_item_toggle(
+            frame,
+            search_roi=TeapotCoords720p.PARTY_CAROUSEL_ROI,
+            icon_template=self.storm_pod_icon_template,
+            on_template=self.on_template,
+            off_template=self.off_template,
+        )
+        trigger_pt = (
+            bottom_tp.click_point
+            if bottom_tp.found and bottom_tp.click_point
+            else (bottom_st.click_point if bottom_st.found else None)
+        )
+
+        # Single-item optimization: if only teapot is requested, teapot is visible and ALREADY in
+        # desired state, no click is needed at all.
+        if (
+            desired_storm is None
+            and desired_teapot is not None
+            and bottom_tp.found
+            and bottom_tp.is_on == desired_teapot
+        ):
+            result["teapot"] = bool(desired_teapot)
+            self.current_run_armed = result["teapot"]
+            self.current_run_storm_pod_armed = False
+            return result
+
+        if trigger_pt is not None:
+            click_fn(*trigger_pt)
+            if self.carousel_poll_sec > 0:
+                sleeper(self.carousel_poll_sec)
+            after = screencap_fn()
+            if after is not None:
+                det_st2, det_tp2 = self._detect_dual_dialog(after)
+                if det_st2.found or det_tp2.found:
+                    if desired_storm is not None:
+                        result["storm_pod"] = self._apply_toggle(
+                            "Storm Pod", det_st2, desired_storm, click_fn=click_fn
+                        )
+                    if desired_teapot is not None:
+                        result["teapot"] = self._apply_toggle(
+                            "Starlight Teapot", det_tp2, desired_teapot, click_fn=click_fn
+                        )
+                    click_fn(*TeapotCoords720p.PARTY_DIALOG_CLOSE_BUTTON)
+                    self.current_run_armed = result["teapot"]
+                    self.current_run_storm_pod_armed = result["storm_pod"]
+                    return result
+                # Did not open a popup -> single-item direct toggle succeeded!
+                if desired_teapot is not None and bottom_tp.found:
+                    result["teapot"] = bool(desired_teapot)
+                if desired_storm is not None and bottom_st.found:
+                    result["storm_pod"] = bool(desired_storm)
+                self.current_run_armed = result["teapot"]
+                self.current_run_storm_pod_armed = result["storm_pod"]
                 return result
 
+        # 3) Fallback carousel wait when neither icon was visible on the first frame.
+        pending: dict[str, tuple[bool, np.ndarray | None]] = {}
+        if desired_teapot is not None:
+            pending["teapot"] = (desired_teapot, self.teapot_icon_template)
+        if desired_storm is not None:
+            pending["storm_pod"] = (desired_storm, self.storm_pod_icon_template)
         deadline = clock() + max(0.0, self.carousel_wait_sec)
-        while pending:
+        while pending and clock() < deadline:
+            if self.carousel_poll_sec > 0:
+                sleeper(self.carousel_poll_sec)
             frame = screencap_fn()
             if frame is None:
                 break
-            resolved_now: list[str] = []
-            for key, (desired_on, icon_tpl) in pending.items():
-                if icon_tpl is None:
-                    resolved_now.append(key)
-                    continue
+            for key in list(pending):
+                desired_on, icon_tpl = pending[key]
                 det = detect_item_toggle(
                     frame,
                     search_roi=TeapotCoords720p.PARTY_CAROUSEL_ROI,
@@ -396,13 +501,7 @@ class TeapotHook:
                 )
                 if det.found and det.is_on is not None:
                     result[key] = self._apply_toggle(key, det, desired_on, click_fn=click_fn)
-                    resolved_now.append(key)
-            for key in resolved_now:
-                pending.pop(key, None)
-            if not pending or clock() >= deadline:
-                break
-            if self.carousel_poll_sec > 0:
-                sleeper(self.carousel_poll_sec)
+                    pending.pop(key)
 
         self.current_run_armed = result["teapot"]
         self.current_run_storm_pod_armed = result["storm_pod"]
