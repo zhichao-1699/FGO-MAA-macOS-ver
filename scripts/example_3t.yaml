@@ -1,0 +1,7 @@
+# 示例 3T 周回剧本（支持标准 YAML 结构，也支持直接写 fga_command 快捷串）
+name: 示例3T周回模板
+notes: 1面放技能+3号位宝具，2面换人+1号位宝具，3面御主加攻+1号位宝具
+default_card_priority: "WB, WA, WQ, B, A, Q, RB, RA, RQ"
+fga_command: "a1d1g16,#,x21e14,#,j14"
+extensions:
+  teapot: false

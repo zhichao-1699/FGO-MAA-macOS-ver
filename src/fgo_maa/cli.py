@@ -21,6 +21,7 @@ from fgo_maa.controllers import (
     discover_playcover_windows,
     select_fgo_window,
 )
+from fgo_maa.domain.plan import BattlePlan, PlanParseError
 from fgo_maa.engine import (
     FgoRunner,
     RunnerConfig,
@@ -30,6 +31,7 @@ from fgo_maa.engine import (
     load_resource_stack,
 )
 from fgo_maa.engine.runner import capture_frame
+from fgo_maa.importers import load_fga_json_file, load_plan_yaml, parse_fga_command
 
 
 def _save_and_report_frame(label: str, image: np.ndarray, output_dir: Path) -> None:
@@ -250,16 +252,55 @@ def _cmd_crop(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_plan_from_args(plan_path: str | None, fga_cmd: str | None) -> BattlePlan | None:
+    if plan_path and fga_cmd is not None:
+        raise PlanParseError("Cannot specify both --plan and --fga-cmd")
+    if plan_path:
+        path = Path(plan_path)
+        if path.suffix.lower() in {".fga", ".json"}:
+            return load_fga_json_file(path)
+        return load_plan_yaml(path)
+    if fga_cmd is not None:
+        return BattlePlan(name="cli-fga-cmd", waves=parse_fga_command(fga_cmd))
+    return None
+
+
+def _cmd_validate_plan(args: argparse.Namespace) -> int:
+    try:
+        plan = _load_plan_from_args(args.plan, args.fga_cmd)
+    except PlanParseError as exc:
+        print(f"INVALID PLAN: {exc}", file=sys.stderr)
+        return 1
+    if plan is None:
+        print("ERROR: provide --plan <file> or --fga-cmd <dsl>", file=sys.stderr)
+        return 1
+
+    print(f"Plan OK: {plan.name!r} | party={plan.party} | waves={len(plan.waves)}")
+    print(f"Default Card Priority: {plan.default_card_priority.to_fga_string()}")
+    for wi, wave in enumerate(plan.waves, start=1):
+        prio = wave.card_priority.to_fga_string() if wave.card_priority else "(default)"
+        print(f"  Wave {wi} [priority={prio}]:")
+        for ti, turn in enumerate(wave.turns, start=1):
+            summary = [a.model_dump(mode="json") for a in turn.actions]
+            print(f"    Turn {ti}: {summary}")
+    return 0
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     project_root = Path(args.project_root).resolve()
     resource_dirs = default_resource_dirs(project_root, server=args.server)
+    try:
+        plan = _load_plan_from_args(args.plan, args.fga_cmd)
+    except PlanParseError as exc:
+        print(f"ERROR loading battle plan: {exc}", file=sys.stderr)
+        return 1
 
     if args.dry_check:
         res = load_resource_stack(resource_dirs)
         nodes = res.node_list
         print(
             f"Dry check OK | server={args.server} | bundles={[str(p) for p in resource_dirs]} | "
-            f"nodes={len(nodes)}"
+            f"nodes={len(nodes)} | plan={plan.name if plan else None}"
         )
         if args.entry not in nodes:
             print(
@@ -279,6 +320,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(
         f"Connected ({args.mode}) to "
         f"{picked.window_title if picked else args.address or args.window_id}"
+        + (f" | plan={plan.name!r}" if plan else " | mode=M1-basic")
     )
     runner = FgoRunner(
         RunnerConfig(
@@ -286,6 +328,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             log_dir=Path(args.log_dir),
             save_draw=args.save_draw,
             max_runs=args.max_runs,
+            plan=plan,
+            skill_confirmation=args.skill_confirm,
         ),
         controller=ctrl,
     )
@@ -398,6 +442,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Max runs before clean stop (default: 1)",
     )
+    run.add_argument("--plan", help="Path to YAML or .fga/.json battle plan")
+    run.add_argument("--fga-cmd", help="Inline FGA AutoSkill command string, e.g. 'a1b14,#,5,#,6'")
+    run.add_argument(
+        "--skill-confirm",
+        action="store_true",
+        help="Set if in-game skill confirmation dialog is enabled",
+    )
     run.add_argument(
         "--save-draw",
         action="store_true",
@@ -411,6 +462,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Load and validate resource bundles + entry node offline without connecting",
     )
     run.set_defaults(func=_cmd_run)
+
+    val = subparsers.add_parser(
+        "validate-plan",
+        help="Parse and inspect a YAML/.fga battle plan or inline FGA command string",
+    )
+    val.add_argument("--plan", help="Path to YAML or .fga/.json battle plan")
+    val.add_argument("--fga-cmd", help="Inline FGA AutoSkill command string")
+    val.set_defaults(func=_cmd_validate_plan)
 
     return parser
 

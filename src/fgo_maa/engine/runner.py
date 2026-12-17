@@ -17,6 +17,11 @@ from maa.define import MaaMacOSInputMethodEnum
 from maa.resource import Resource
 from maa.tasker import Tasker
 
+from fgo_maa.agent.battle_actions import (
+    BattleSession,
+    FgoM2BattleTurnAction,
+    FgoM2PickCardsAction,
+)
 from fgo_maa.controllers import (
     ControllerMode,
     DiscoveredTarget,
@@ -26,6 +31,7 @@ from fgo_maa.controllers import (
     discover_playcover_windows,
     select_fgo_window,
 )
+from fgo_maa.domain.plan import BattlePlan
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +65,9 @@ class RunnerConfig:
     debug_mode: bool = False
     max_runs: int = 1
     allow_refill: bool = False
+    plan: BattlePlan | None = None
+    skill_confirmation: bool = False
+    battle_action_delay_sec: float = 0.35
     extra_override: dict[str, Any] = field(default_factory=dict)
 
 
@@ -189,10 +198,11 @@ class _M1TempPickCardsAction(CustomAction):
 class _M1RepeatQuotaAction(CustomAction):
     """Tracks completed runs on Repeat screen; clicks Repeat if under quota, else stops."""
 
-    def __init__(self, stats: RunStats, max_runs: int) -> None:
+    def __init__(self, stats: RunStats, max_runs: int, on_new_run=None) -> None:
         super().__init__()
         self._stats = stats
         self._max_runs = max_runs
+        self._on_new_run = on_new_run
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         self._stats.completed_runs += 1
@@ -203,11 +213,22 @@ class _M1RepeatQuotaAction(CustomAction):
             context.override_next(argv.node_name, ["OuterLoop_Stop"])
             return CustomAction.RunResult(success=True)
 
+        if self._on_new_run is not None:
+            self._on_new_run()
+
         box = argv.box
         cx = int(box[0] + box[2] // 2)
         cy = int(box[1] + box[3] // 2)
         ok = context.tasker.controller.post_click(cx, cy).wait().succeeded
         return CustomAction.RunResult(success=bool(ok))
+
+
+def _find_battle_image_dir(resource_dirs: tuple[Path, ...]) -> Path | None:
+    for bundle_dir in reversed(resource_dirs):
+        candidate = bundle_dir / "image" / "battle"
+        if candidate.exists():
+            return candidate
+    return None
 
 
 class FgoRunner:
@@ -216,6 +237,7 @@ class FgoRunner:
     def __init__(self, config: RunnerConfig, controller: Controller | None = None) -> None:
         self.config = config
         self.stats = RunStats()
+        self.battle_session: BattleSession | None = None
 
         config.log_dir.mkdir(parents=True, exist_ok=True)
         Tasker.set_log_dir(config.log_dir)
@@ -230,14 +252,44 @@ class FgoRunner:
         if not self.tasker.bind(self.resource, controller):
             raise RuntimeError("Failed to bind Resource/Controller to MaaFramework Tasker")
 
+    def _increment_turn(self) -> None:
+        self.stats.turns_played += 1
+
     def _register_builtin_customs(self) -> None:
         self.resource.register_custom_action(
             "FgoM1TempPickCards",
             _M1TempPickCardsAction(self.stats),
         )
+        if self.config.plan is not None:
+            self.battle_session = BattleSession.from_battle_dir(
+                self.config.plan,
+                battle_image_dir=_find_battle_image_dir(self.config.resource_dirs),
+                action_delay_sec=self.config.battle_action_delay_sec,
+                skill_confirmation=self.config.skill_confirmation,
+            )
+            self.resource.register_custom_action(
+                "FgoM2BattleTurn",
+                FgoM2BattleTurnAction(self.battle_session),
+            )
+            self.resource.register_custom_action(
+                "FgoM2PickCards",
+                FgoM2PickCardsAction(
+                    self.battle_session,
+                    on_turn_complete=self._increment_turn,
+                ),
+            )
+
         self.resource.register_custom_action(
             "FgoM1RepeatOrStop",
-            _M1RepeatQuotaAction(self.stats, max_runs=self.config.max_runs),
+            _M1RepeatQuotaAction(
+                self.stats,
+                max_runs=self.config.max_runs,
+                on_new_run=(
+                    self.battle_session.reset_for_new_run
+                    if self.battle_session is not None
+                    else None
+                ),
+            ),
         )
 
     def run_task(
@@ -245,8 +297,31 @@ class FgoRunner:
         entry: str = "OuterLoop_Start",
         pipeline_override: dict[str, Any] | None = None,
     ) -> bool:
-        merged_override = dict(self.config.extra_override)
+        merged_override: dict[str, Any] = {}
+        if self.battle_session is not None:
+            merged_override["Battle_ClickAttack"] = {
+                "action": {
+                    "type": "Custom",
+                    "param": {"custom_action": "FgoM2BattleTurn"},
+                }
+            }
+            merged_override["Battle_SelectTempCards"] = {
+                "action": {
+                    "type": "Custom",
+                    "param": {"custom_action": "FgoM2PickCards"},
+                }
+            }
+        for node_name, patch in self.config.extra_override.items():
+            if node_name in merged_override and isinstance(patch, dict):
+                merged_override[node_name] = {**merged_override[node_name], **patch}
+            else:
+                merged_override[node_name] = patch
         if pipeline_override:
-            merged_override.update(pipeline_override)
+            for node_name, patch in pipeline_override.items():
+                if node_name in merged_override and isinstance(patch, dict):
+                    merged_override[node_name] = {**merged_override[node_name], **patch}
+                else:
+                    merged_override[node_name] = patch
+
         job = self.tasker.post_task(entry, merged_override or None).wait()
         return bool(job.succeeded)
