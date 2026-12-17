@@ -169,7 +169,7 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
                 or reward_ok
                 or (row.matched_ce in policy.craft_essences and (not policy.mlb_only or row.is_mlb))
             )
-        return True
+        return not policy.mlb_only or row.grand_normal_mlb or row.grand_reward_mlb or row.is_mlb
     return not (
         (policy.craft_essences and row.matched_ce not in policy.craft_essences)
         or (policy.mlb_only and not row.is_mlb)
