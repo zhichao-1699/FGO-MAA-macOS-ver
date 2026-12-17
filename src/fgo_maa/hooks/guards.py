@@ -1,0 +1,278 @@
+"""Offline bond/drop stop guards and screenshot-based stagnation detection."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+from pydantic import BaseModel, Field, field_validator
+
+from fgo_maa.engine.telemetry import DropItemRecord
+from fgo_maa.hooks.events import HookEvent, HookEventType
+
+BOND_SLOT_CENTERS_X_720P: tuple[int, ...] = (192, 416, 640, 864, 1088)
+BOND_TEXT_Y_RANGE_720P: tuple[int, int] = (480, 545)
+BOND_SLOT_HALF_WIDTH_720P: int = 105
+DROPS_SEARCH_ROI_720P: tuple[int, int, int, int] = (115, 75, 1050, 410)
+
+
+def _validate_frame(frame: np.ndarray) -> None:
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
+        raise ValueError("Expected a nonempty three-channel BGR image")
+    if not frame.size:
+        raise ValueError("Expected a nonempty three-channel BGR image")
+
+
+def _match(image: np.ndarray, template: np.ndarray) -> np.ndarray | None:
+    _validate_frame(template)
+    if image.shape[0] < template.shape[0] or image.shape[1] < template.shape[1]:
+        return None
+    # A spatially constant template has undefined normalized correlation.
+    if not np.any(np.var(template.astype(np.float32), axis=(0, 1)) > 0):
+        return None
+    return cv2.matchTemplate(image, template, cv2.TM_CCOEFF_NORMED)
+
+
+class BondGuardConfig(BaseModel, frozen=True):
+    enabled: bool = True
+    ignore_slots: tuple[int, ...] = ()
+    match_threshold: float = Field(default=0.78, ge=0.1, le=1.0)
+
+    @field_validator("ignore_slots")
+    @classmethod
+    def validate_slots(cls, slots: tuple[int, ...]) -> tuple[int, ...]:
+        if any(slot < 1 or slot > 5 for slot in slots):
+            raise ValueError("ignore_slots must contain slots 1..5")
+        return slots
+
+
+def detect_max_bond_slots(
+    frame_bgr: np.ndarray,
+    bond_max_template: np.ndarray | None,
+    *,
+    threshold: float = 0.78,
+) -> tuple[int, ...]:
+    _validate_frame(frame_bgr)
+    if frame_bgr.shape[0] < 550 or frame_bgr.shape[1] < 1200:
+        raise ValueError("Bond detection requires an image at least 1200x550")
+    if bond_max_template is None:
+        return ()
+    slots = []
+    y1, y2 = BOND_TEXT_Y_RANGE_720P
+    for slot, x in enumerate(BOND_SLOT_CENTERS_X_720P, 1):
+        roi = frame_bgr[y1:y2, x - BOND_SLOT_HALF_WIDTH_720P : x + BOND_SLOT_HALF_WIDTH_720P]
+        scores = _match(roi, bond_max_template)
+        if scores is not None and float(scores.max()) >= threshold:
+            slots.append(slot)
+    return tuple(slots)
+
+
+class BondGuardHook:
+    def __init__(
+        self,
+        config: BondGuardConfig,
+        *,
+        bond_max_template: np.ndarray | None = None,
+        name: str = "bond_guard",
+    ) -> None:
+        self.config = config
+        self.enabled = config.enabled
+        self.name = name
+        self.bond_max_template = bond_max_template
+        self.stop_requested = False
+        self.stop_reason = ""
+        self.triggered_slots: tuple[int, ...] = ()
+
+    @classmethod
+    def from_outer_dir(cls, outer_dir: Path | None, config: BondGuardConfig) -> "BondGuardHook":
+        path = outer_dir / "bond_max.png" if outer_dir is not None else None
+        template = cv2.imread(str(path)) if path is not None and path.is_file() else None
+        return cls(config, bond_max_template=template)
+
+    def inspect_bond_frame(self, frame_bgr: np.ndarray) -> tuple[int, ...]:
+        if not self.enabled:
+            return ()
+        slots = tuple(
+            slot
+            for slot in detect_max_bond_slots(
+                frame_bgr,
+                self.bond_max_template,
+                threshold=self.config.match_threshold,
+            )
+            if slot not in self.config.ignore_slots
+        )
+        if slots:
+            self.stop_requested = True
+            self.triggered_slots = slots
+            self.stop_reason = f"Maximum bond reached in slots: {slots}"
+        return slots
+
+    def on_event(self, event: HookEvent) -> None:
+        if event.event_type == HookEventType.SESSION_START:
+            self.stop_requested = False
+            self.stop_reason = ""
+            self.triggered_slots = ()
+        frame = event.payload.get("bond_frame")
+        if isinstance(frame, np.ndarray):
+            self.inspect_bond_frame(frame)
+
+
+class DropStopTarget(BaseModel, frozen=True):
+    name: str
+    target_count: int = Field(default=1, ge=1, le=9999)
+    threshold: float = Field(default=0.80, ge=0.1, le=1.0)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, name: str) -> str:
+        if not name.strip():
+            raise ValueError("name must not be empty")
+        return name.strip()
+
+
+class DropStopConfig(BaseModel, frozen=True):
+    enabled: bool = True
+    targets: tuple[DropStopTarget, ...] = ()
+    stop_when_all_reached: bool = False
+
+
+def count_drop_matches(
+    frame_bgr: np.ndarray,
+    template_bgr: np.ndarray,
+    *,
+    search_roi: tuple[int, int, int, int] = DROPS_SEARCH_ROI_720P,
+    threshold: float = 0.80,
+    min_distance: int = 55,
+) -> int:
+    _validate_frame(frame_bgr)
+    x, y, width, height = search_roi
+    if x < 0 or y < 0 or width <= 0 or height <= 0 or min_distance < 0:
+        raise ValueError("Invalid search ROI or suppression distance")
+    scores = _match(frame_bgr[y : y + height, x : x + width], template_bgr)
+    if scores is None:
+        return 0
+    ys, xs = np.where(scores >= threshold)
+    order = np.argsort(-scores[ys, xs], kind="stable")
+    kept: list[tuple[int, int]] = []
+    for index in order:
+        point = (int(xs[index]), int(ys[index]))
+        if all((point[0] - px) ** 2 + (point[1] - py) ** 2 > min_distance**2 for px, py in kept):
+            kept.append(point)
+    return len(kept)
+
+
+class DropStopHook:
+    def __init__(
+        self,
+        config: DropStopConfig,
+        *,
+        templates: Mapping[str, np.ndarray] | None = None,
+        name: str = "drop_stop",
+    ) -> None:
+        self.config = config
+        self.enabled = config.enabled
+        self.name = name
+        self.templates = dict(templates or {})
+        self.counts = dict.fromkeys((target.name for target in config.targets), 0)
+        self.stop_requested = False
+        self.stop_reason = ""
+
+    def _record(self, drops: tuple[DropItemRecord, ...]) -> None:
+        for drop in drops:
+            if drop.item_name in self.counts:
+                self.counts[drop.item_name] += drop.count
+        reached = [self.counts[t.name] >= t.target_count for t in self.config.targets]
+        if reached and (all(reached) if self.config.stop_when_all_reached else any(reached)):
+            self.stop_requested = True
+            names = [t.name for t, done in zip(self.config.targets, reached, strict=True) if done]
+            self.stop_reason = f"Drop targets reached: {', '.join(names)}"
+
+    def inspect_drops_frame(self, frame_bgr: np.ndarray) -> tuple[DropItemRecord, ...]:
+        if not self.enabled:
+            return ()
+        drops = []
+        for name in self.counts:
+            target = next(t for t in self.config.targets if t.name == name)
+            if name not in self.templates:
+                continue
+            count = count_drop_matches(frame_bgr, self.templates[name], threshold=target.threshold)
+            if count:
+                drops.append(DropItemRecord(item_name=name, count=count))
+        self._record(tuple(drops))
+        return tuple(drops)
+
+    def on_event(self, event: HookEvent) -> None:
+        if event.event_type == HookEventType.SESSION_START:
+            self.counts = dict.fromkeys(self.counts, 0)
+            self.stop_requested = False
+            self.stop_reason = ""
+        elif self.enabled and event.event_type == HookEventType.DROPS_OBSERVED:
+            drops = tuple(
+                value
+                if isinstance(value, DropItemRecord)
+                else DropItemRecord(**value)
+                if isinstance(value, Mapping)
+                else DropItemRecord(item_name=value[0], count=value[1])
+                for value in event.payload.get("drops", ())
+            )
+            self._record(drops)
+
+
+class StuckWatchdogConfig(BaseModel, frozen=True):
+    enabled: bool = True
+    stuck_timeout_sec: float = Field(default=30.0, gt=0.0, le=600.0)
+    diff_threshold: float = Field(default=1.5, ge=0.0, le=255.0)
+    stuck_dir: Path = Path("debug/stuck")
+
+
+@dataclass(frozen=True)
+class StuckCheckResult:
+    is_stuck: bool
+    stagnant_seconds: float
+    mean_abs_diff: float
+    saved_path: Path | None = None
+
+
+class StuckWatchdog:
+    def __init__(self, config: StuckWatchdogConfig) -> None:
+        self.config = config
+        self.reset()
+
+    def reset(self) -> None:
+        self._reference: np.ndarray | None = None
+        self.last_change_ts: float | None = None
+
+    def check(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        now: float,
+        label: str = "stuck",
+    ) -> StuckCheckResult:
+        _validate_frame(frame_bgr)
+        gray = cv2.resize(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY), (160, 90))
+        diff = (
+            0.0
+            if self._reference is None
+            else float(
+                np.mean(np.abs(gray.astype(np.float32) - self._reference.astype(np.float32)))
+            )
+        )
+        if self._reference is None or diff >= self.config.diff_threshold:
+            self._reference = gray
+            self.last_change_ts = now
+            return StuckCheckResult(False, 0.0, diff)
+        assert self.last_change_ts is not None
+        elapsed = max(0.0, now - self.last_change_ts)
+        if self.config.enabled and elapsed >= self.config.stuck_timeout_sec:
+            # Keep evidence inside the configured directory even for externally supplied labels.
+            safe_label = Path(label).name or "stuck"
+            path = self.config.stuck_dir / f"{safe_label}_{int(now)}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not cv2.imwrite(str(path), frame_bgr):
+                raise OSError(f"Could not save stuck screenshot: {path}")
+            self._reference = gray
+            self.last_change_ts = now
+            return StuckCheckResult(True, elapsed, diff, path)
+        return StuckCheckResult(False, elapsed, diff)
