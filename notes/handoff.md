@@ -20,7 +20,12 @@
     - `specs/M4-01-hooks-and-telemetry.md`（Codex 实现、主控审阅加固多线程锁与局末复位后合入）：`hooks/events.py`（`HookBus` 异常隔离）、`hooks/builtin.py`（`TelemetryHook` / `NotifierHook`）、`engine/telemetry.py`（SQLite WAL + JSONL 导出）。
     - `specs/M4-02-chaldea-and-task-planners.md`（Codex 实现、主控审阅合入）：`importers/chaldea_importer.py`（Chaldea/Laplace JSON 嗅探与导入）+ `tasks/base.py`（`TaskRegistry`）+ `tasks/planners.py`（抽箱 / 礼物盒国服 OCR 堆叠解析 / 普通+附加技能升级 / 每日队列 AP 预算编排）。
     - 主控集成：实机裁入 `assets/resource/server/cn/image/outer/teapot_off.png`，实现 `hooks/teapot.py`（星见茶壶自动勾选与配额耗尽关回）、`tasks/plugins.py`、`engine/runner.py`（事件总线+Telemetry+茶壶动作桥接）、`cli.py`（自动识别 Chaldea JSON、`--teapot`/`--max-teapots`/`--telemetry-db`、`stats`、`task` 子命令）、`scripts/example_daily_queue.yaml` 与 `tests/unit/test_m4_integration.py`。
-- **全量验证状态**：`.venv/bin/pytest` **484 passed (0 skipped)**，`.venv/bin/ruff check src tests` **All checks passed!**。
+  - **M4.5（BBchannel 对标核心增强，离线全量通过，待 M2~M4.5 一次性实机联调）**：
+    - 实机标定并裁入 `outer/bond_max.png`（5 槽位 `1.000` vs `0.24~0.29`）与 `refill/{gold_apple,silver_apple,saint_quartz}.png`（跨两张实机图均 `1.000`）。
+    - `specs/M4.5-01-combat-strategies-and-support-enhancements.md`（Codex 实现、主控审阅加固合入）：发牌条件技能块（`HandCondition` / `ConditionalSkillBlock`）、逐槽多档选卡与暴击门槛（`CardStrategy` / `select_by_card_strategies`）、波次补刀回合专属技能/选卡（`extra_actions` / `extra_card_options` / `extra_card_strategies`）、令咒回血/复活枚举、助战宝具等级/从者等级/5 附加技能与冠位三礼装槽。
+    - `specs/M4.5-02-refill-guards-and-game-data.md`（Codex 实现、主控审阅并防重复计数加固合入）：`domain/refill_policy.py`（可控吃苹果顺延 + 圣晶石安全硬锁）、`hooks/guards.py`（满羁绊按槽位忽略停机 + 指定掉落达标停机 + 防卡死截图留证）、`domain/game_data.py`（兼容加载 BBchannel 12,144 行从者与御主元数据，支持别名模糊检索与技能目标类型查询）。
+    - 主控集成：`agent/refill_actions.py`、`battle_actions.py`（偷看发牌执行条件技能 + 多档选卡 + 令咒回血 + 随机点击/延迟微调 + `no_speedup_tap` + Watchdog）、`engine/runner.py`（苹果/满羁绊/掉落停机节点接管）、`cli.py`（`--refill`/`--max-apples`/`--stop-on-max-bond`/`--drop-stop`/`--stuck-timeout`/`--jitter-*`/`lookup`）与 `tests/unit/test_m45_integration.py`。
+- **全量验证状态**：`.venv/bin/pytest` **566 passed (0 skipped)**，`.venv/bin/ruff check src tests` **All checks passed!**。
 - **本地未提交但持续复用的目录（均在 `.gitignore`）**：
   - `refs/`：上游只读浅克隆（`MaaFramework`、`FGA`、`MaaAssistantArknights`）
   - `tests/fixtures/`：本机实采的 13 张国服 `1280×720` 实机夹具（`support`、`party`、`battle_idle_01/02`、`battle_cards_01`、`result_bond`、`result_exp`、`drops`、`repeat`、`friend_request`、`ap_refill_01/02`、`terminal`）
@@ -47,11 +52,9 @@
 4. Codex 交回后：主控检查 `git status --short` 白名单 → 通读全部代码/diff → 亲自运行 `pytest` + `ruff` → fast-forward 合入 `main` → `git worktree remove` + `git branch -d` → 审阅发现的小问题由主控直接修好并重测。
 
 ## 4. 下次会话直接接续入口
-1. **入口 A（推荐先做）——M2 + M3 + M4 联合实机一次性验收**：
-   - 运行一套实机 3T 剧本 + 智能助战 + 星见茶壶 + Telemetry 统计验证：
-     `.venv/bin/fgo-maa run --fga-cmd "<剧本串>" --support-mode preferred --support-class caster --support-friends-only --support-mlb --teapot --max-teapots 1 --max-runs 2 --save-draw`
-   - 跑完后直接检查统计入库：`.venv/bin/fgo-maa stats`。
-   - 顺手可补采特定从者/礼装助战模板至 `assets/support_templates/{servants,ces}/` 以及 `resist.png`、`stun.png`、`retry.png`。
-2. **入口 B——启动 Milestone 5（本地 Web 控制台）**：
-   - **Codex 块级任务 `M5-01`**：`src/fgo_maa/web/api.py`（FastAPI REST + WebSocket 实时事件流推送 + 剧本 CRUD/FGA & Chaldea 导入 + SQLite 统计与任务队列接口）；
-   - **主控负责**：现代前端 Web UI（剧本编辑器、任务启停与助战/茶壶开关、实时日志与识别标注图查看、掉落与耗时统计看板）及端到端联调。
+1. **入口 A（当前推荐）——M2 ~ M4.5 一次性实机联合验收**：
+   - 在 PlayCover 国服 FGO 上一次验证 3T 剧本、智能助战、星见茶壶、满羁绊/掉落停机、吃苹果回复与 SQLite 统计入库：
+     `.venv/bin/fgo-maa run --fga-cmd "<剧本串>" --support-mode preferred --support-class caster --support-friends-only --support-mlb --teapot --max-teapots 1 --stop-on-max-bond --ignore-bond-slots 1 --stuck-timeout 30 --max-runs 2 --save-draw`
+   - 跑完查看统计：`.venv/bin/fgo-maa stats`，从者别名检索测试：`.venv/bin/fgo-maa lookup 学妹`。
+2. **入口 B——讨论并启动 Milestone 5（本地 Web 控制台）**：
+   - 实机测试稳固后，先对齐 Web UI 交互设计（充分利用 `GameDataCatalog` 实现从者中文/别名下拉选择、技能名自动带出、条件发牌与多档选卡可视化编排、助战/茶壶/苹果/护肝开关与实时统计看板），再分派 FastAPI 后端给 Codex、前端由主控主导实现。

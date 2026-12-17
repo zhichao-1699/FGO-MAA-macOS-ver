@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import random
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -11,13 +13,19 @@ from maa.context import Context
 from maa.custom_action import CustomAction
 
 from fgo_maa.domain.battle_state import BattleState, TurnContext
-from fgo_maa.domain.card_planner import plan_command_cards, should_shuffle_cards
+from fgo_maa.domain.card_planner import (
+    matches_hand_condition,
+    plan_command_cards,
+    select_by_card_strategies,
+    should_shuffle_cards,
+)
 from fgo_maa.domain.plan import (
     AdvancedCardOptions,
     AttackAction,
     BattlePlan,
     CardPriorityRule,
     CommandSpellAction,
+    CommandSpellEffect,
     MasterSkillAction,
     NoOpAction,
     OrderChangeAction,
@@ -25,6 +33,7 @@ from fgo_maa.domain.plan import (
     SkillTarget,
     TargetEnemyAction,
 )
+from fgo_maa.hooks.guards import StuckCheckResult, StuckWatchdog
 from fgo_maa.vision.card_parser import CommandCardParser
 from fgo_maa.vision.servant_tracker import DynamicServantTracker
 from fgo_maa.vision.stage_diff import StageChangeDetector
@@ -55,7 +64,9 @@ class BattleCoords720p:
     }
 
     COMMAND_SPELL_TOGGLE: tuple[int, int] = (1055, 115)
+    COMMAND_SPELL_HEAL: tuple[int, int] = (640, 235)
     COMMAND_SPELL_NP_CHARGE: tuple[int, int] = (640, 350)
+    COMMAND_SPELL_REVIVE: tuple[int, int] = (640, 465)
 
     SKILL_TARGETS: dict[SkillTarget, tuple[int, int]] = {
         SkillTarget.SERVANT_1: (350, 440),
@@ -127,12 +138,18 @@ class BattleSession:
     current_turn: TurnContext | None = None
     pending_attack: AttackAction | None = None
     action_delay_sec: float = 0.35
+    pre_skill_delay_sec: float = 0.0
     idle_poll_interval_sec: float = 0.45
     idle_wait_timeout_sec: float = 18.0
     skill_confirmation: bool = False
     enable_details_capture: bool = False
     shuffle_master_skill: int = 3
     shuffled_this_run: bool = False
+    jitter_px: int = 0
+    jitter_sec: float = 0.0
+    no_speedup_tap: bool = False
+    watchdog: StuckWatchdog | None = None
+    on_watchdog_stuck: Callable[[StuckCheckResult], None] | None = None
 
     def __post_init__(self) -> None:
         self.state = BattleState(self.plan)
@@ -153,11 +170,17 @@ class BattleSession:
         battle_image_dir: Path | None = None,
         *,
         action_delay_sec: float = 0.35,
+        pre_skill_delay_sec: float = 0.0,
         idle_poll_interval_sec: float = 0.45,
         idle_wait_timeout_sec: float = 18.0,
         skill_confirmation: bool = False,
         enable_details_capture: bool | None = None,
         shuffle_master_skill: int = 3,
+        jitter_px: int = 0,
+        jitter_sec: float = 0.0,
+        no_speedup_tap: bool = False,
+        watchdog: StuckWatchdog | None = None,
+        on_watchdog_stuck: Callable[[StuckCheckResult], None] | None = None,
     ) -> BattleSession:
         parser = CommandCardParser(
             weak_template=battle_image_dir / "weak.png" if battle_image_dir else None,
@@ -175,18 +198,36 @@ class BattleSession:
             card_parser=parser,
             servant_tracker=tracker,
             action_delay_sec=action_delay_sec,
+            pre_skill_delay_sec=pre_skill_delay_sec,
             idle_poll_interval_sec=idle_poll_interval_sec,
             idle_wait_timeout_sec=idle_wait_timeout_sec,
             skill_confirmation=skill_confirmation,
             enable_details_capture=details_flag,
             shuffle_master_skill=shuffle_master_skill,
+            jitter_px=jitter_px,
+            jitter_sec=jitter_sec,
+            no_speedup_tap=no_speedup_tap,
+            watchdog=watchdog,
+            on_watchdog_stuck=on_watchdog_stuck,
         )
 
 
-def _click(context: Context, pos: tuple[int, int], delay_sec: float) -> bool:
-    ok = bool(context.tasker.controller.post_click(pos[0], pos[1]).wait().succeeded)
-    if ok and delay_sec > 0:
-        time.sleep(delay_sec)
+def _click(
+    context: Context,
+    pos: tuple[int, int],
+    delay_sec: float,
+    *,
+    jitter_px: int = 0,
+    jitter_sec: float = 0.0,
+) -> bool:
+    x, y = pos
+    if jitter_px > 0:
+        x = max(0, min(1279, x + random.randint(-jitter_px, jitter_px)))
+        y = max(0, min(719, y + random.randint(-jitter_px, jitter_px)))
+    ok = bool(context.tasker.controller.post_click(x, y).wait().succeeded)
+    total_delay = delay_sec + (random.uniform(0.0, jitter_sec) if jitter_sec > 0 else 0.0)
+    if ok and total_delay > 0:
+        time.sleep(total_delay)
     return ok
 
 
@@ -203,11 +244,17 @@ def _wait_battle_idle(
     timeout_sec: float,
     poll_interval_sec: float,
     speedup_tap: bool = True,
+    watchdog: StuckWatchdog | None = None,
+    on_watchdog_stuck: Callable[[StuckCheckResult], None] | None = None,
 ) -> bool:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         img = _screencap_fresh(context)
         if img is not None:
+            if watchdog is not None:
+                check = watchdog.check(img, now=time.monotonic(), label="battle_idle_wait")
+                if check.is_stuck and on_watchdog_stuck is not None:
+                    on_watchdog_stuck(check)
             reco = context.run_recognition("Battle_ClickAttack", img)
             if reco is not None and reco.hit:
                 return True
@@ -225,19 +272,40 @@ class FgoM2BattleTurnAction(CustomAction):
         super().__init__()
         self._session = session
 
+    def _tap(self, context: Context, pos: tuple[int, int], delay_sec: float | None = None) -> bool:
+        return _click(
+            context,
+            pos,
+            self._session.action_delay_sec if delay_sec is None else delay_sec,
+            jitter_px=self._session.jitter_px,
+            jitter_sec=self._session.jitter_sec,
+        )
+
+    def _wait_idle(self, context: Context, *, timeout_sec: float | None = None) -> bool:
+        return _wait_battle_idle(
+            context,
+            timeout_sec=self._session.idle_wait_timeout_sec
+            if timeout_sec is None
+            else timeout_sec,
+            poll_interval_sec=self._session.idle_poll_interval_sec,
+            speedup_tap=not self._session.no_speedup_tap,
+            watchdog=self._session.watchdog,
+            on_watchdog_stuck=self._session.on_watchdog_stuck,
+        )
+
     def _click_target(self, context: Context, target: SkillTarget) -> bool:
         if target is SkillTarget.TRANSFORM:
             time.sleep(max(self._session.action_delay_sec, 1.0))
             return True
         resolved = self._session.servant_tracker.state.resolve_skill_target(target)
         pos = BattleCoords720p.SKILL_TARGETS[resolved]
-        return _click(context, pos, self._session.action_delay_sec)
+        return self._tap(context, pos)
 
     def _capture_details_face_cards(self, context: Context, slots: tuple[int, ...]) -> None:
         delay = self._session.action_delay_sec
         for slot in slots:
-            _click(context, BattleCoords720p.SERVANT_OPEN_DETAILS[slot], delay)
-            _click(context, BattleCoords720p.SERVANT_DETAILS_INFO_TAB, max(delay, 0.45))
+            self._tap(context, BattleCoords720p.SERVANT_OPEN_DETAILS[slot], delay)
+            self._tap(context, BattleCoords720p.SERVANT_DETAILS_INFO_TAB, max(delay, 0.45))
             details_img = _screencap_fresh(context)
             if (
                 details_img is not None
@@ -245,7 +313,7 @@ class FgoM2BattleTurnAction(CustomAction):
                 and details_img.shape[1] >= 360
             ):
                 self._session.servant_tracker.register_face_card_from_details(slot, details_img)
-            _click(context, BattleCoords720p.SERVANT_DETAILS_CLOSE, delay)
+            self._tap(context, BattleCoords720p.SERVANT_DETAILS_CLOSE, delay)
 
     def _observe_field(self, context: Context, img) -> None:
         if img is None or img.ndim != 3 or img.shape[0] < 700 or img.shape[1] < 1260:
@@ -255,24 +323,22 @@ class FgoM2BattleTurnAction(CustomAction):
             self._capture_details_face_cards(context, obs.needs_face_capture)
 
     def _execute_action(self, context: Context, action) -> AttackAction | None:
-        delay = self._session.action_delay_sec
         if isinstance(action, TargetEnemyAction):
-            _click(context, BattleCoords720p.ENEMY_TARGETS[action.enemy], delay)
+            self._tap(context, BattleCoords720p.ENEMY_TARGETS[action.enemy])
             return None
 
         if isinstance(action, ServantSkillAction):
+            if self._session.pre_skill_delay_sec > 0:
+                time.sleep(self._session.pre_skill_delay_sec)
             pos = BattleCoords720p.SERVANT_SKILLS[(action.servant, action.skill)]
-            _click(context, pos, delay)
+            self._tap(context, pos)
             if self._session.state.skill_confirmation:
-                _click(context, BattleCoords720p.SKILL_CONFIRM_OK, delay)
+                self._tap(context, BattleCoords720p.SKILL_CONFIRM_OK)
             for target in action.targets:
                 self._click_target(context, target)
-            _click(context, BattleCoords720p.SPEEDUP_DISMISS, delay)
-            _wait_battle_idle(
-                context,
-                timeout_sec=self._session.idle_wait_timeout_sec,
-                poll_interval_sec=self._session.idle_poll_interval_sec,
-            )
+            if not self._session.no_speedup_tap:
+                self._tap(context, BattleCoords720p.SPEEDUP_DISMISS)
+            self._wait_idle(context)
             if SkillTarget.TRANSFORM in action.targets:
                 fresh = _screencap_fresh(context)
                 if fresh is not None and fresh.shape[0] >= 700 and fresh.shape[1] >= 1260:
@@ -280,47 +346,43 @@ class FgoM2BattleTurnAction(CustomAction):
             return None
 
         if isinstance(action, MasterSkillAction):
-            _click(context, BattleCoords720p.MASTER_SKILL_TOGGLE, delay)
-            _click(context, BattleCoords720p.MASTER_SKILLS[action.skill], delay)
+            if self._session.pre_skill_delay_sec > 0:
+                time.sleep(self._session.pre_skill_delay_sec)
+            self._tap(context, BattleCoords720p.MASTER_SKILL_TOGGLE)
+            self._tap(context, BattleCoords720p.MASTER_SKILLS[action.skill])
             if self._session.state.skill_confirmation:
-                _click(context, BattleCoords720p.SKILL_CONFIRM_OK, delay)
+                self._tap(context, BattleCoords720p.SKILL_CONFIRM_OK)
             if action.target is not None:
                 self._click_target(context, action.target)
-            _click(context, BattleCoords720p.SPEEDUP_DISMISS, delay)
-            _wait_battle_idle(
-                context,
-                timeout_sec=self._session.idle_wait_timeout_sec,
-                poll_interval_sec=self._session.idle_poll_interval_sec,
-            )
+            if not self._session.no_speedup_tap:
+                self._tap(context, BattleCoords720p.SPEEDUP_DISMISS)
+            self._wait_idle(context)
             return None
 
         if isinstance(action, OrderChangeAction):
-            _click(context, BattleCoords720p.MASTER_SKILL_TOGGLE, delay)
-            _click(context, BattleCoords720p.MASTER_SKILLS[3], delay)
+            self._tap(context, BattleCoords720p.MASTER_SKILL_TOGGLE)
+            self._tap(context, BattleCoords720p.MASTER_SKILLS[3])
             if self._session.state.skill_confirmation:
-                _click(context, BattleCoords720p.SKILL_CONFIRM_OK, delay)
-            _click(context, BattleCoords720p.ORDER_CHANGE_STARTING[action.starting], delay)
-            _click(context, BattleCoords720p.ORDER_CHANGE_SUB[action.sub], delay)
-            _click(context, BattleCoords720p.ORDER_CHANGE_CONFIRM, delay)
-            _wait_battle_idle(
-                context,
-                timeout_sec=max(self._session.idle_wait_timeout_sec, 20.0),
-                poll_interval_sec=self._session.idle_poll_interval_sec,
-            )
+                self._tap(context, BattleCoords720p.SKILL_CONFIRM_OK)
+            self._tap(context, BattleCoords720p.ORDER_CHANGE_STARTING[action.starting])
+            self._tap(context, BattleCoords720p.ORDER_CHANGE_SUB[action.sub])
+            self._tap(context, BattleCoords720p.ORDER_CHANGE_CONFIRM)
+            self._wait_idle(context, timeout_sec=max(self._session.idle_wait_timeout_sec, 20.0))
             self._session.servant_tracker.state.apply_order_change(action.starting, action.sub)
             self._observe_field(context, _screencap_fresh(context))
             return None
 
         if isinstance(action, CommandSpellAction):
-            _click(context, BattleCoords720p.COMMAND_SPELL_TOGGLE, delay)
-            _click(context, BattleCoords720p.COMMAND_SPELL_NP_CHARGE, delay)
+            self._tap(context, BattleCoords720p.COMMAND_SPELL_TOGGLE)
+            spell_pos = {
+                CommandSpellEffect.HEAL: BattleCoords720p.COMMAND_SPELL_HEAL,
+                CommandSpellEffect.NP_CHARGE: BattleCoords720p.COMMAND_SPELL_NP_CHARGE,
+                CommandSpellEffect.REVIVE: BattleCoords720p.COMMAND_SPELL_REVIVE,
+            }[action.effect]
+            self._tap(context, spell_pos)
             if action.target is not None:
                 self._click_target(context, action.target)
-            _wait_battle_idle(
-                context,
-                timeout_sec=self._session.idle_wait_timeout_sec,
-                poll_interval_sec=self._session.idle_poll_interval_sec,
-            )
+            self._wait_idle(context)
             return None
 
         if isinstance(action, AttackAction):
@@ -358,13 +420,42 @@ class FgoM2BattleTurnAction(CustomAction):
             if atk is not None:
                 pending_attack = atk if pending_attack is None else pending_attack.merge(atk)
 
-        self._session.current_turn = turn_ctx
-        self._session.pending_attack = pending_attack
-
         box = argv.box
         cx = int(box[0] + box[2] // 2)
         cy = int(box[1] + box[3] // 2)
-        ok = _click(context, (cx, cy), 0.0)
+
+        # Peek command cards if this turn has hand-conditional skill blocks.
+        if turn_ctx.conditional_blocks:
+            if not self._tap(context, (cx, cy), max(self._session.action_delay_sec, 0.8)):
+                return CustomAction.RunResult(success=False)
+            cards_img = _screencap_fresh(context)
+            matched_actions = []
+            if cards_img is not None:
+                peek_cards = self._session.card_parser.parse(cards_img)
+                if cards_img.ndim == 3 and cards_img.shape[0] >= 600 and cards_img.shape[1] >= 1260:
+                    peek_cards = self._session.servant_tracker.assign_card_owners(
+                        cards_img, peek_cards
+                    )
+                for block in turn_ctx.conditional_blocks:
+                    if matches_hand_condition(peek_cards, block.condition):
+                        matched_actions.extend(block.actions)
+                        if block.stop_on_match:
+                            break
+            if not matched_actions:
+                self._session.current_turn = turn_ctx
+                self._session.pending_attack = pending_attack
+                return CustomAction.RunResult(success=True)
+            # Return to battle idle, run matched conditional skills, then re-open Attack.
+            self._tap(context, BattleCoords720p.ATTACK_BACK_BUTTON)
+            self._wait_idle(context)
+            for action in matched_actions:
+                atk = self._execute_action(context, action)
+                if atk is not None:
+                    pending_attack = atk if pending_attack is None else pending_attack.merge(atk)
+
+        self._session.current_turn = turn_ctx
+        self._session.pending_attack = pending_attack
+        ok = self._tap(context, (cx, cy), 0.0)
         return CustomAction.RunResult(success=ok)
 
 
@@ -440,9 +531,18 @@ class FgoM2PickCardsAction(CustomAction):
             if self._session.current_turn is not None
             else CardPriorityRule()
         )
-        selection = plan_command_cards(
-            cards, priority, self._session.pending_attack, options=options
+        strategies = (
+            self._session.current_turn.card_strategies
+            if self._session.current_turn is not None
+            else ()
         )
+        selection = (
+            select_by_card_strategies(cards, strategies, priority) if strategies else None
+        )
+        if selection is None:
+            selection = plan_command_cards(
+                cards, priority, self._session.pending_attack, options=options
+            )
         logger.info(
             "Card selection | picks=%s backup=%s",
             [(p.kind, p.slot) for p in selection.picks],

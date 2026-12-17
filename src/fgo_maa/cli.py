@@ -24,7 +24,9 @@ from fgo_maa.controllers import (
     discover_playcover_windows,
     select_fgo_window,
 )
+from fgo_maa.domain.game_data import GameDataCatalog
 from fgo_maa.domain.plan import BattlePlan, PlanParseError
+from fgo_maa.domain.refill_policy import AppleKind, RefillPolicy
 from fgo_maa.domain.support_policy import (
     SupportClass,
     SupportPolicy,
@@ -40,6 +42,12 @@ from fgo_maa.engine import (
     load_resource_stack,
 )
 from fgo_maa.engine.runner import capture_frame
+from fgo_maa.hooks import (
+    BondGuardConfig,
+    DropStopConfig,
+    DropStopTarget,
+    StuckWatchdogConfig,
+)
 from fgo_maa.importers import (
     import_chaldea_config,
     import_fga_config,
@@ -383,13 +391,61 @@ def _cmd_run(args: argparse.Namespace) -> int:
         else project_root / "assets" / "support_templates"
     )
 
+    refill_policy: RefillPolicy | None = None
+    if args.refill:
+        apples = tuple(
+            AppleKind(tok.strip().lower()) for tok in args.refill.split(",") if tok.strip()
+        )
+        refill_policy = RefillPolicy(
+            enabled=True,
+            preferred_apples=apples,
+            max_apples=args.max_apples,
+            allow_saint_quartz=args.allow_sq,
+        )
+
+    bond_guard: BondGuardConfig | None = None
+    if args.stop_on_max_bond:
+        ignored = tuple(
+            int(tok.strip()) for tok in (args.ignore_bond_slots or "").split(",") if tok.strip()
+        )
+        bond_guard = BondGuardConfig(enabled=True, ignore_slots=ignored)
+
+    drop_stop: DropStopConfig | None = None
+    drop_templates: dict[str, Path] = {}
+    if args.drop_stop:
+        targets: list[DropStopTarget] = []
+        for raw_spec in args.drop_stop:
+            if "=" not in raw_spec:
+                print(
+                    f"ERROR: invalid --drop-stop {raw_spec!r}; expected name=path[:count]",
+                    file=sys.stderr,
+                )
+                return 1
+            name, rest = raw_spec.split("=", 1)
+            if ":" in rest and rest.rsplit(":", 1)[1].isdigit():
+                path_str, cnt_str = rest.rsplit(":", 1)
+                count = int(cnt_str)
+            else:
+                path_str, count = rest, 1
+            targets.append(DropStopTarget(name=name.strip(), target_count=count))
+            drop_templates[name.strip()] = Path(path_str.strip())
+        drop_stop = DropStopConfig(enabled=True, targets=tuple(targets))
+
+    watchdog_cfg = (
+        StuckWatchdogConfig(enabled=True, stuck_timeout_sec=args.stuck_timeout)
+        if args.stuck_timeout > 0
+        else None
+    )
+
     if args.dry_check:
         res = load_resource_stack(resource_dirs)
         nodes = res.node_list
         print(
             f"Dry check OK | server={args.server} | bundles={[str(p) for p in resource_dirs]} | "
             f"nodes={len(nodes)} | plan={plan.name if plan else None} | "
-            f"support={support_policy.mode.value if support_policy else 'first'}"
+            f"support={support_policy.mode.value if support_policy else 'first'} | "
+            f"refill={refill_policy.preferred_apples if refill_policy else 'off'} | "
+            f"bond_guard={bool(bond_guard)} | drop_stop={len(drop_templates)}"
         )
         if args.entry not in nodes:
             print(
@@ -425,7 +481,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
             plan=plan,
             support_policy=support_policy,
             support_templates_dir=support_templates_dir,
+            refill_policy=refill_policy,
+            bond_guard=bond_guard,
+            drop_stop=drop_stop,
+            drop_templates=drop_templates,
+            watchdog=watchdog_cfg,
             skill_confirmation=args.skill_confirm,
+            jitter_px=args.jitter_px,
+            jitter_sec=args.jitter_sec,
+            no_speedup_tap=args.no_speedup_tap,
             enable_telemetry=not args.no_telemetry,
             telemetry_db=Path(args.telemetry_db),
             teapot=args.teapot,
@@ -537,6 +601,42 @@ def _cmd_task(args: argparse.Namespace) -> int:
         return 0
 
     return 1
+
+
+def _cmd_lookup(args: argparse.Namespace) -> int:
+    project_root = Path(args.project_root).resolve()
+    servant_path = (
+        Path(args.servant_db)
+        if args.servant_db
+        else project_root / "refs/BBC/BBchannel/servant_info_CH.json"
+    )
+    master_path = (
+        Path(args.master_db)
+        if args.master_db
+        else project_root / "refs/BBC/BBchannel/master_info.json"
+    )
+    if not servant_path.is_file():
+        print(f"ERROR: servant metadata DB not found at {servant_path}", file=sys.stderr)
+        return 1
+    catalog = GameDataCatalog.from_bbchannel_files(
+        servant_path=servant_path,
+        master_path=master_path if master_path.is_file() else None,
+    )
+    matches = catalog.search_servants(args.query, limit=args.limit)
+    if not matches:
+        print(f"No servants matched {args.query!r}")
+        return 0
+    for s in matches:
+        np_str = s.np_color.value if s.np_color else "unknown"
+        skills = [
+            f"S{i + 1}:{n}({k.value})"
+            for i, (n, k) in enumerate(zip(s.skill_names, s.skill_target_kinds, strict=False))
+        ]
+        print(
+            f"  {s.name} [{s.servant_class} {s.rarity}★ NP={np_str}] | "
+            f"aliases={list(s.aliases)} | {', '.join(skills)}"
+        )
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -705,6 +805,60 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable SQLite telemetry recording for this run",
     )
     run.add_argument(
+        "--refill",
+        help="Comma-separated apple fallback order, e.g. 'gold,silver,bronze' (off by default)",
+    )
+    run.add_argument(
+        "--max-apples",
+        type=int,
+        default=0,
+        help="Max AP refill apples to consume in this session (0 = unlimited)",
+    )
+    run.add_argument(
+        "--allow-sq",
+        action="store_true",
+        help="Explicitly unlock Saint Quartz consumption if listed in --refill",
+    )
+    run.add_argument(
+        "--stop-on-max-bond",
+        action="store_true",
+        help="Stop cleanly after finishing a run if any non-ignored servant hits max bond",
+    )
+    run.add_argument(
+        "--ignore-bond-slots",
+        default="",
+        help="Comma-separated 1-based bond slots (1..5) to ignore for max-bond stop, e.g. '1,2'",
+    )
+    run.add_argument(
+        "--drop-stop",
+        action="append",
+        default=[],
+        help="Stop when target drop template reaches count, e.g. 'ce=assets/drop_ce.png:1'",
+    )
+    run.add_argument(
+        "--stuck-timeout",
+        type=float,
+        default=0.0,
+        help="Save stuck evidence screenshot if screen is stagnant for N seconds (0 = disabled)",
+    )
+    run.add_argument(
+        "--jitter-px",
+        type=int,
+        default=0,
+        help="Randomize battle tap coordinates by +/-N pixels (default: 0)",
+    )
+    run.add_argument(
+        "--jitter-sec",
+        type=float,
+        default=0.0,
+        help="Add random 0..N seconds jitter to battle action delays (default: 0.0)",
+    )
+    run.add_argument(
+        "--no-speedup-tap",
+        action="store_true",
+        help="Disable extra tap to speed up skill animations",
+    )
+    run.add_argument(
         "--save-draw",
         action="store_true",
         help="Save MaaFramework recognition debug draws",
@@ -759,6 +913,17 @@ def build_parser() -> argparse.ArgumentParser:
     dq = task_sub.add_parser("plan-queue", help="Validate and schedule a YAML/JSON daily queue")
     dq.add_argument("file", help="Path to daily queue YAML or JSON file")
     task.set_defaults(func=_cmd_task)
+
+    lookup = subparsers.add_parser(
+        "lookup",
+        help="Search servant metadata by name or alias (NP color, skill names & target types)",
+    )
+    lookup.add_argument("query", help="Servant name, alias (e.g. 学妹/帝王花), or SN")
+    lookup.add_argument("--limit", type=int, default=5, help="Max matches to display")
+    lookup.add_argument("--project-root", default=".", help="Project root path")
+    lookup.add_argument("--servant-db", help="Optional path to servant metadata JSON")
+    lookup.add_argument("--master-db", help="Optional path to master equip metadata JSON")
+    lookup.set_defaults(func=_cmd_lookup)
 
     return parser
 

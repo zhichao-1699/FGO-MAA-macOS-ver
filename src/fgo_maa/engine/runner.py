@@ -22,6 +22,7 @@ from fgo_maa.agent.battle_actions import (
     FgoM2BattleTurnAction,
     FgoM2PickCardsAction,
 )
+from fgo_maa.agent.refill_actions import FgoM45RefillAction, RefillSession
 from fgo_maa.agent.support_actions import FgoM3SupportSelectAction, SupportSession
 from fgo_maa.controllers import (
     ControllerMode,
@@ -33,13 +34,21 @@ from fgo_maa.controllers import (
     select_fgo_window,
 )
 from fgo_maa.domain.plan import BattlePlan
+from fgo_maa.domain.refill_policy import RefillPolicy
 from fgo_maa.domain.support_policy import SupportClass, SupportPolicy, SupportSelectionMode
 from fgo_maa.engine.telemetry import TelemetryStore
 from fgo_maa.hooks import (
+    BondGuardConfig,
+    BondGuardHook,
+    DropStopConfig,
+    DropStopHook,
     HookBus,
     HookEvent,
     HookEventType,
     LifecycleHook,
+    StuckCheckResult,
+    StuckWatchdog,
+    StuckWatchdogConfig,
     TeapotHook,
     TelemetryHook,
 )
@@ -79,8 +88,16 @@ class RunnerConfig:
     plan: BattlePlan | None = None
     support_policy: SupportPolicy | None = None
     support_templates_dir: Path | None = None
+    refill_policy: RefillPolicy | None = None
+    bond_guard: BondGuardConfig | None = None
+    drop_stop: DropStopConfig | None = None
+    drop_templates: dict[str, Path] = field(default_factory=dict)
+    watchdog: StuckWatchdogConfig | None = None
     skill_confirmation: bool = False
     battle_action_delay_sec: float = 0.35
+    jitter_px: int = 0
+    jitter_sec: float = 0.0
+    no_speedup_tap: bool = False
     enable_telemetry: bool = False
     telemetry_db: Path = Path("debug/telemetry.db")
     teapot: bool = False
@@ -257,6 +274,59 @@ class _M4PartyStartAction(CustomAction):
         return CustomAction.RunResult(success=bool(ok))
 
 
+class _M45ResultBondAction(CustomAction):
+    """Inspect bond screen for max bond slots before advancing."""
+
+    def __init__(self, bond_guard: BondGuardHook) -> None:
+        super().__init__()
+        self._bond_guard = bond_guard
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        ctrl = context.tasker.controller
+        if ctrl.post_screencap().wait().succeeded and ctrl.cached_image is not None:
+            triggered = self._bond_guard.inspect_bond_frame(ctrl.cached_image)
+            if triggered:
+                logger.warning("BondGuard triggered stop: %s", self._bond_guard.stop_reason)
+        ok = ctrl.post_click(640, 620).wait().succeeded
+        return CustomAction.RunResult(success=bool(ok))
+
+
+class _M45ResultDropsAction(CustomAction):
+    """Inspect drops screen for target items, emit DROPS_OBSERVED, and advance."""
+
+    def __init__(
+        self,
+        drop_stop: DropStopHook,
+        hook_bus: HookBus,
+        session_id_getter,
+        run_index_getter,
+    ) -> None:
+        super().__init__()
+        self._drop_stop = drop_stop
+        self._hook_bus = hook_bus
+        self._session_id_getter = session_id_getter
+        self._run_index_getter = run_index_getter
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        ctrl = context.tasker.controller
+        if ctrl.post_screencap().wait().succeeded and ctrl.cached_image is not None:
+            drops = self._drop_stop.inspect_drops_frame(ctrl.cached_image, record=False)
+            if drops:
+                self._hook_bus.emit(
+                    HookEvent(
+                        event_type=HookEventType.DROPS_OBSERVED,
+                        session_id=self._session_id_getter(),
+                        run_index=self._run_index_getter(),
+                        payload={"drops": drops},
+                    )
+                )
+        box = argv.box
+        cx = int(box[0] + box[2] // 2)
+        cy = int(box[1] + box[3] // 2)
+        ok = ctrl.post_click(cx, cy).wait().succeeded
+        return CustomAction.RunResult(success=bool(ok))
+
+
 class _M1RepeatQuotaAction(CustomAction):
     """Tracks completed runs on Repeat screen; clicks Repeat if under quota, else stops."""
 
@@ -266,21 +336,26 @@ class _M1RepeatQuotaAction(CustomAction):
         max_runs: int,
         on_new_run=None,
         on_run_completed=None,
+        stop_guard_checker=None,
     ) -> None:
         super().__init__()
         self._stats = stats
         self._max_runs = max_runs
         self._on_new_run = on_new_run
         self._on_run_completed = on_run_completed
+        self._stop_guard_checker = stop_guard_checker
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         self._stats.completed_runs += 1
-        will_continue = self._max_runs <= 0 or self._stats.completed_runs < self._max_runs
+        guard_reason = self._stop_guard_checker() if self._stop_guard_checker else ""
+        quota_reached = self._max_runs > 0 and self._stats.completed_runs >= self._max_runs
+        will_continue = not guard_reason and not quota_reached
         if self._on_run_completed is not None:
             self._on_run_completed(self._stats.completed_runs, will_continue)
         if not will_continue:
             self._stats.stop_reason = (
-                f"Reached max_runs ({self._stats.completed_runs}/{self._max_runs})"
+                guard_reason
+                or f"Reached max_runs ({self._stats.completed_runs}/{self._max_runs})"
             )
             context.override_next(argv.node_name, ["OuterLoop_Stop"])
             return CustomAction.RunResult(success=True)
@@ -320,10 +395,14 @@ class FgoRunner:
         self.stats = RunStats()
         self.battle_session: BattleSession | None = None
         self.support_session: SupportSession | None = None
+        self.refill_session: RefillSession | None = None
         self.hook_bus = HookBus()
         self.telemetry_store: TelemetryStore | None = None
         self.telemetry_hook: TelemetryHook | None = None
         self.teapot_hook: TeapotHook | None = None
+        self.bond_guard_hook: BondGuardHook | None = None
+        self.drop_stop_hook: DropStopHook | None = None
+        self.watchdog: StuckWatchdog | None = None
         self._active_session_id = ""
         self._current_run_index = 1
         self._run_turns_before = 0
@@ -359,8 +438,55 @@ class FgoRunner:
             )
             self.hook_bus.register(self.teapot_hook)
 
+        if self.config.bond_guard is not None and self.config.bond_guard.enabled:
+            self.bond_guard_hook = BondGuardHook.from_outer_dir(
+                _find_image_subdir(self.config.resource_dirs, "outer"),
+                self.config.bond_guard,
+            )
+            self.hook_bus.register(self.bond_guard_hook)
+
+        if self.config.drop_stop is not None and self.config.drop_stop.enabled:
+            loaded_drops: dict[str, np.ndarray] = {}
+            for name, path in self.config.drop_templates.items():
+                if path.is_file():
+                    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+                    if img is not None:
+                        loaded_drops[name] = img
+            self.drop_stop_hook = DropStopHook(self.config.drop_stop, templates=loaded_drops)
+            self.hook_bus.register(self.drop_stop_hook)
+
+        if self.config.watchdog is not None and self.config.watchdog.enabled:
+            self.watchdog = StuckWatchdog(self.config.watchdog)
+
         for hook in self.config.extra_hooks:
             self.hook_bus.register(hook, replace=True)
+
+    def _check_stop_guards(self) -> str:
+        if self.bond_guard_hook is not None and self.bond_guard_hook.stop_requested:
+            return self.bond_guard_hook.stop_reason
+        if self.drop_stop_hook is not None and self.drop_stop_hook.stop_requested:
+            return self.drop_stop_hook.stop_reason
+        return ""
+
+    def _handle_watchdog_stuck(self, check: StuckCheckResult) -> None:
+        logger.warning(
+            "Stuck watchdog triggered (%.1fs stagnant), evidence saved to %s",
+            check.stagnant_seconds,
+            check.saved_path,
+        )
+        self.hook_bus.emit(
+            HookEvent(
+                event_type=HookEventType.ERROR_OCCURRED,
+                session_id=self._active_session_id,
+                run_index=self._current_run_index,
+                payload={
+                    "message": (
+                        f"Screen stagnant for {check.stagnant_seconds:.1f}s "
+                        f"(saved={check.saved_path})"
+                    )
+                },
+            )
+        )
 
     def _increment_turn(self) -> None:
         self.stats.turns_played += 1
@@ -414,6 +540,11 @@ class FgoRunner:
                 battle_image_dir=_find_image_subdir(self.config.resource_dirs, "battle"),
                 action_delay_sec=self.config.battle_action_delay_sec,
                 skill_confirmation=self.config.skill_confirmation,
+                jitter_px=self.config.jitter_px,
+                jitter_sec=self.config.jitter_sec,
+                no_speedup_tap=self.config.no_speedup_tap,
+                watchdog=self.watchdog,
+                on_watchdog_stuck=self._handle_watchdog_stuck,
             )
             self.resource.register_custom_action(
                 "FgoM2BattleTurn",
@@ -456,6 +587,36 @@ class FgoRunner:
                 ),
             )
 
+        if self.config.refill_policy is not None and self.config.refill_policy.enabled:
+            self.refill_session = RefillSession.from_refill_dir(
+                self.config.refill_policy,
+                _find_image_subdir(self.config.resource_dirs, "refill"),
+            )
+            self.resource.register_custom_action(
+                "FgoM45Refill",
+                FgoM45RefillAction(
+                    self.refill_session,
+                    on_stop_reason=self._set_stop_reason,
+                ),
+            )
+
+        if self.bond_guard_hook is not None:
+            self.resource.register_custom_action(
+                "FgoM45ResultBond",
+                _M45ResultBondAction(self.bond_guard_hook),
+            )
+
+        if self.drop_stop_hook is not None:
+            self.resource.register_custom_action(
+                "FgoM45ResultDrops",
+                _M45ResultDropsAction(
+                    self.drop_stop_hook,
+                    self.hook_bus,
+                    session_id_getter=lambda: self._active_session_id,
+                    run_index_getter=lambda: self._current_run_index,
+                ),
+            )
+
         self.resource.register_custom_action(
             "FgoM1RepeatOrStop",
             _M1RepeatQuotaAction(
@@ -467,6 +628,7 @@ class FgoRunner:
                     else None
                 ),
                 on_run_completed=self._handle_run_completed,
+                stop_guard_checker=self._check_stop_guards,
             ),
         )
 
@@ -488,6 +650,27 @@ class FgoRunner:
                 "action": {
                     "type": "Custom",
                     "param": {"custom_action": "FgoM4PartyStart"},
+                }
+            }
+        if self.refill_session is not None:
+            merged_override["Refill_DetectedStop"] = {
+                "action": {
+                    "type": "Custom",
+                    "param": {"custom_action": "FgoM45Refill"},
+                }
+            }
+        if self.bond_guard_hook is not None:
+            merged_override["Result_Bond"] = {
+                "action": {
+                    "type": "Custom",
+                    "param": {"custom_action": "FgoM45ResultBond"},
+                }
+            }
+        if self.drop_stop_hook is not None:
+            merged_override["Result_DropsNext"] = {
+                "action": {
+                    "type": "Custom",
+                    "param": {"custom_action": "FgoM45ResultDrops"},
                 }
             }
         if self.battle_session is not None:

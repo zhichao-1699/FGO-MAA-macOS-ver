@@ -11,6 +11,7 @@ from fgo_maa.domain.plan import (
     BattlePlan,
     CardPriorityRule,
     CommandSpellAction,
+    CommandSpellEffect,
     MasterSkillAction,
     NoOpAction,
     OrderChangeAction,
@@ -86,8 +87,11 @@ def _action(data: Any) -> TurnAction:
     if kind in ("target_enemy", "enemy", "t"):
         return TargetEnemyAction(enemy=_integer(_alias(data, "enemy", "target"), "enemy", 1, 3))
     if kind in ("command_spell", "cs"):
+        effect = CommandSpellEffect(data.get("effect", CommandSpellEffect.NP_CHARGE))
         return CommandSpellAction(
-            spell=_integer(data.get("spell", 1), "spell", 1, 3), target=_target(data.get("target"))
+            spell=_integer(data.get("spell", 1), "spell", 1, 3),
+            target=_target(data.get("target")),
+            effect=effect,
         )
     if kind in ("np", "attack", "a"):
         nps = data.get("nps", [data["servant"]] if "servant" in data else [])

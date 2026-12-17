@@ -188,7 +188,9 @@ class DropStopHook:
             names = [t.name for t, done in zip(self.config.targets, reached, strict=True) if done]
             self.stop_reason = f"Drop targets reached: {', '.join(names)}"
 
-    def inspect_drops_frame(self, frame_bgr: np.ndarray) -> tuple[DropItemRecord, ...]:
+    def inspect_drops_frame(
+        self, frame_bgr: np.ndarray, *, record: bool = True
+    ) -> tuple[DropItemRecord, ...]:
         if not self.enabled:
             return ()
         drops = []
@@ -199,8 +201,10 @@ class DropStopHook:
             count = count_drop_matches(frame_bgr, self.templates[name], threshold=target.threshold)
             if count:
                 drops.append(DropItemRecord(item_name=name, count=count))
-        self._record(tuple(drops))
-        return tuple(drops)
+        result = tuple(drops)
+        if record:
+            self._record(result)
+        return result
 
     def on_event(self, event: HookEvent) -> None:
         if event.event_type == HookEventType.SESSION_START:

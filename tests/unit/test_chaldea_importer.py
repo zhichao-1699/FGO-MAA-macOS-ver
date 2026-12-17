@@ -105,7 +105,7 @@ def test_skill_targets(target):
         (
             ("command_spell", "CS"),
             {"target": "right"},
-            {"kind": "command_spell", "spell": 1, "target": "right"},
+            {"kind": "command_spell", "spell": 1, "target": "right", "effect": "np_charge"},
         ),
         (
             ("np", "attack", "NP", "A"),
