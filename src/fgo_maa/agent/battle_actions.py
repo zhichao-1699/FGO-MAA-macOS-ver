@@ -35,6 +35,7 @@ from fgo_maa.domain.plan import (
 )
 from fgo_maa.hooks.guards import StuckCheckResult, StuckWatchdog
 from fgo_maa.vision.card_parser import CommandCardParser
+from fgo_maa.vision.ocr import AppleVisionOcrEngine, OcrBox, OcrEngine
 from fgo_maa.vision.servant_tracker import DynamicServantTracker
 from fgo_maa.vision.stage_diff import StageChangeDetector
 
@@ -113,6 +114,10 @@ class BattleCoords720p:
     }
 
     SKILL_CONFIRM_OK: tuple[int, int] = (840, 425)
+    SKILL_CONFIRM_CANCEL: tuple[int, int] = (440, 425)
+    BATTLE_MENU_BUTTON: tuple[int, int] = (1105, 290)
+    BATTLE_MENU_SETTINGS_BUTTON: tuple[int, int] = (640, 300)
+    BATTLE_SETTINGS_CLOSE: tuple[int, int] = (640, 625)
     SPEEDUP_DISMISS: tuple[int, int] = (1130, 470)
 
     SERVANT_OPEN_DETAILS: dict[int, tuple[int, int]] = {
@@ -148,6 +153,9 @@ class BattleSession:
     jitter_px: int = 0
     jitter_sec: float = 0.0
     no_speedup_tap: bool = False
+    auto_disable_skill_confirm: bool = False
+    ocr_engine: OcrEngine | None = None
+    _skill_confirm_checked: bool = False
     watchdog: StuckWatchdog | None = None
     on_watchdog_stuck: Callable[[StuckCheckResult], None] | None = None
 
@@ -179,6 +187,8 @@ class BattleSession:
         jitter_px: int = 0,
         jitter_sec: float = 0.0,
         no_speedup_tap: bool = False,
+        auto_disable_skill_confirm: bool = False,
+        ocr_engine: OcrEngine | None = None,
         watchdog: StuckWatchdog | None = None,
         on_watchdog_stuck: Callable[[StuckCheckResult], None] | None = None,
     ) -> BattleSession:
@@ -192,6 +202,11 @@ class BattleSession:
             plan.needs_servant_tracking()
             if enable_details_capture is None
             else enable_details_capture
+        )
+        effective_ocr = (
+            ocr_engine
+            if ocr_engine is not None
+            else (AppleVisionOcrEngine() if auto_disable_skill_confirm else None)
         )
         return cls(
             plan=plan,
@@ -207,9 +222,46 @@ class BattleSession:
             jitter_px=jitter_px,
             jitter_sec=jitter_sec,
             no_speedup_tap=no_speedup_tap,
+            auto_disable_skill_confirm=auto_disable_skill_confirm,
+            ocr_engine=effective_ocr,
             watchdog=watchdog,
             on_watchdog_stuck=on_watchdog_stuck,
         )
+
+
+def detect_skill_confirm_dialog(boxes: tuple[OcrBox, ...]) -> tuple[int, int] | None:
+    """Return Cancel button coords if OCR detects an active Skill Confirmation dialog."""
+    full_text = " ".join(box.text for box in boxes)
+    has_prompt = any(kw in full_text for kw in ("使用技能", "技能使用", "是否使用", "发动技能"))
+    if not has_prompt:
+        return None
+    for box in boxes:
+        cleaned = box.text.strip()
+        if box.y < 340:
+            continue
+        if cleaned == "否" or any(kw in cleaned for kw in ("取消", "关闭")):
+            return (box.x + box.w // 2, box.y + box.h // 2)
+    return BattleCoords720p.SKILL_CONFIRM_CANCEL
+
+
+def find_skill_confirm_setting_toggle(boxes: tuple[OcrBox, ...]) -> tuple[int, int] | None:
+    """Locate the OFF button on the '技能使用确认' row inside Battle Settings."""
+    label_y: int | None = None
+    for box in boxes:
+        if any(kw in box.text for kw in ("技能使用确认", "使用确认", "技能确认")):
+            label_y = box.y + box.h // 2
+            break
+    if label_y is None:
+        return None
+    same_row = [box for box in boxes if abs((box.y + box.h // 2) - label_y) <= 36 and box.x >= 500]
+    for box in same_row:
+        if any(kw in box.text for kw in ("关", "OFF", "关闭", "否")):
+            return (box.x + box.w // 2, box.y + box.h // 2)
+    if same_row:
+        # Fallback: rightmost toggle button on that row.
+        rightmost = max(same_row, key=lambda b: b.x)
+        return (rightmost.x + rightmost.w // 2, rightmost.y + rightmost.h // 2)
+    return None
 
 
 def _click(
@@ -322,6 +374,59 @@ class FgoM2BattleTurnAction(CustomAction):
         if self._session.enable_details_capture and obs.needs_face_capture:
             self._capture_details_face_cards(context, obs.needs_face_capture)
 
+    def _maybe_disable_skill_confirmation(
+        self, context: Context, skill_pos: tuple[int, int]
+    ) -> bool:
+        """If an unexpected Skill Confirmation dialog popped up, disable it in Battle Settings."""
+        if (
+            not self._session.auto_disable_skill_confirm
+            or self._session._skill_confirm_checked
+            or self._session.state.skill_confirmation
+            or self._session.ocr_engine is None
+        ):
+            return False
+        self._session._skill_confirm_checked = True
+        frame = _screencap_fresh(context)
+        if frame is None or not frame.size:
+            return False
+        cancel_pos = detect_skill_confirm_dialog(self._session.ocr_engine.recognize(frame))
+        if cancel_pos is None:
+            return False
+
+        logger.info("Detected Skill Confirmation dialog; auto-disabling in Battle Settings")
+        delay = max(self._session.action_delay_sec, 0.45)
+        self._tap(context, cancel_pos, delay)
+        self._tap(context, BattleCoords720p.BATTLE_MENU_BUTTON, delay)
+
+        # Open Battle Settings tab/button via OCR if visible, else fallback coordinate.
+        menu_frame = _screencap_fresh(context)
+        settings_pos = BattleCoords720p.BATTLE_MENU_SETTINGS_BUTTON
+        if menu_frame is not None and menu_frame.size:
+            for box in self._session.ocr_engine.recognize(menu_frame):
+                if any(kw in box.text for kw in ("战斗设置", "游戏设置", "设置")):
+                    settings_pos = (box.x + box.w // 2, box.y + box.h // 2)
+                    break
+        self._tap(context, settings_pos, delay)
+
+        settings_frame = _screencap_fresh(context)
+        if settings_frame is not None and settings_frame.size:
+            boxes = self._session.ocr_engine.recognize(settings_frame)
+            toggle_pos = find_skill_confirm_setting_toggle(boxes)
+            if toggle_pos is not None:
+                self._tap(context, toggle_pos, delay)
+            close_pos = BattleCoords720p.BATTLE_SETTINGS_CLOSE
+            for box in boxes:
+                if "关闭" in box.text and box.y >= 480:
+                    close_pos = (box.x + box.w // 2, box.y + box.h // 2)
+                    break
+            self._tap(context, close_pos, delay)
+        else:
+            self._tap(context, BattleCoords720p.BATTLE_SETTINGS_CLOSE, delay)
+
+        self._wait_idle(context, timeout_sec=6.0)
+        self._tap(context, skill_pos)
+        return True
+
     def _execute_action(self, context: Context, action) -> AttackAction | None:
         if isinstance(action, TargetEnemyAction):
             self._tap(context, BattleCoords720p.ENEMY_TARGETS[action.enemy])
@@ -334,6 +439,8 @@ class FgoM2BattleTurnAction(CustomAction):
             self._tap(context, pos)
             if self._session.state.skill_confirmation:
                 self._tap(context, BattleCoords720p.SKILL_CONFIRM_OK)
+            else:
+                self._maybe_disable_skill_confirmation(context, pos)
             for target in action.targets:
                 self._click_target(context, target)
             if not self._session.no_speedup_tap:

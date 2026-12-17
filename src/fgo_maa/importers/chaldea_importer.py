@@ -263,6 +263,8 @@ def _laplace_name(data: Mapping[str, Any]) -> str:
     if isinstance(team, Mapping) and team.get("name"):
         return team["name"]
     quest = _alias(data, "questId", "quest_id")
+    if quest is None and isinstance(data.get("quest"), Mapping):
+        quest = data["quest"].get("id")
     return f"chaldea-quest-{quest}" if quest is not None else "unnamed"
 
 

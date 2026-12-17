@@ -89,7 +89,7 @@ def detect_bond_9_slots(
         raise ValueError("min_next_exp must be nonnegative")
     y1, y2 = BOND_GEM_ROW2_Y_RANGE_720P
     hsv = cv2.cvtColor(frame_bgr[y1:y2], cv2.COLOR_BGR2HSV)
-    lit = (hsv[:, :, 1] >= 75) & (hsv[:, :, 2] >= 165)
+    lit = (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 110)
     boxes = ocr_engine.recognize(frame_bgr) if ocr_engine is not None else ()
     slots = []
     for slot, cx in enumerate(BOND_SLOT_CENTERS_X_720P, 1):
@@ -99,8 +99,8 @@ def detect_bond_9_slots(
         if (
             min(fractions[:3]) < 0.50
             or fractions[4] >= 0.35
-            or fractions[3] < 0.60
-            or float(lit[:, cx + 33 : cx + 43].mean()) < 0.55
+            or fractions[3] < 0.58
+            or float(lit[:, cx + 32 : cx + 42].mean()) < 0.50
         ):
             continue
         slot_boxes = sorted(

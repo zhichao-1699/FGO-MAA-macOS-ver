@@ -1,0 +1,446 @@
+"""Unit and integration tests for M4.6 Batch 2 (toggles, outer fixes, launcher, skill confirm)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+
+from fgo_maa.agent.battle_actions import (
+    BattleCoords720p,
+    BattleSession,
+    FgoM2BattleTurnAction,
+    detect_skill_confirm_dialog,
+    find_skill_confirm_setting_toggle,
+)
+from fgo_maa.cli import build_parser, main
+from fgo_maa.controllers.launcher import (
+    LaunchConfig,
+    advance_boot_to_home,
+    classify_boot_screen,
+)
+from fgo_maa.domain.plan import AttackAction, BattlePlan, ServantSkillAction, TurnPlan, WavePlan
+from fgo_maa.engine.runner import (
+    LAST_PLAYED_QUEST_CARD_720P,
+    REPEAT_CLOSE_BUTTON_720P,
+    RunStats,
+    _M1RepeatQuotaAction,
+    _M46FirstClearDoneAction,
+    default_resource_dirs,
+    load_resource_stack,
+)
+from fgo_maa.engine.telemetry import TelemetryStore
+from fgo_maa.hooks import HookBus, HookEvent, HookEventType, TelemetryHook
+from fgo_maa.hooks.teapot import TeapotHook, ToggleMode, detect_item_toggle
+from fgo_maa.vision.ocr import OcrBox
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+OUTER_DIR = PROJECT_ROOT / "assets/resource/server/cn/image/outer"
+FIXTURES_DIR = PROJECT_ROOT / "tests/fixtures"
+
+
+class _FakeJob:
+    def __init__(self, succeeded: bool = True) -> None:
+        self.succeeded = succeeded
+
+    def wait(self) -> _FakeJob:
+        return self
+
+
+class _FakeController:
+    def __init__(self, frames: list[np.ndarray] | None = None) -> None:
+        self.clicks: list[tuple[int, int]] = []
+        self._frames = list(frames or [np.zeros((720, 1280, 3), dtype=np.uint8)])
+        self._idx = 0
+        self.cached_image: np.ndarray | None = self._frames[0]
+
+    def post_click(self, x: int, y: int) -> _FakeJob:
+        self.clicks.append((int(x), int(y)))
+        return _FakeJob(True)
+
+    def post_screencap(self) -> _FakeJob:
+        if self._frames:
+            self.cached_image = self._frames[min(self._idx, len(self._frames) - 1)]
+            self._idx += 1
+        return _FakeJob(True)
+
+
+class _FakeContext:
+    def __init__(self, ctrl: _FakeController) -> None:
+        self.tasker = SimpleNamespace(controller=ctrl)
+        self.overridden: list[tuple[str, list[str]]] = []
+
+    def override_next(self, node_name: str, next_list: list[str]) -> bool:
+        self.overridden.append((node_name, list(next_list)))
+        return True
+
+    def run_recognition(self, node_name: str, img: np.ndarray):
+        return SimpleNamespace(hit=True)
+
+
+class _MockOcr:
+    def __init__(self, responses: list[tuple[OcrBox, ...]]) -> None:
+        self._responses = list(responses)
+        self._i = 0
+
+    def recognize(self, image_bgr: np.ndarray) -> tuple[OcrBox, ...]:
+        if not self._responses:
+            return ()
+        out = self._responses[min(self._i, len(self._responses) - 1)]
+        self._i += 1
+        return out
+
+
+# ---------------------------------------------------------------------------
+# 1. BUG-03 + BUG-08 + REQ-09: Teapot & Storm Pod carousel + Repeat dual toggles
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not (FIXTURES_DIR / "repeat/repeat_quest_teapot_01.png").is_file()
+    or not (FIXTURES_DIR / "party/party_01.png").is_file(),
+    reason="Real repeat/party fixtures unavailable",
+)
+def test_real_party_and_repeat_dual_toggle_detection() -> None:
+    party_tp = cv2.imread(str(FIXTURES_DIR / "party/party_01.png"))
+    repeat_img = cv2.imread(str(FIXTURES_DIR / "repeat/repeat_quest_teapot_01.png"))
+    assert party_tp is not None and repeat_img is not None
+
+    hook = TeapotHook.from_outer_dir(
+        OUTER_DIR,
+        teapot_mode=ToggleMode.ON,
+        storm_pod_mode=ToggleMode.OFF,
+        max_teapots=1,
+    )
+    # On party_01.png, teapot icon is visible and OFF; storm pod is NOT visible.
+    det_tp = detect_item_toggle(
+        party_tp,
+        search_roi=(640, 635, 320, 85),
+        icon_template=hook.teapot_icon_template,
+        on_template=hook.on_template,
+        off_template=hook.off_template,
+    )
+    det_st = detect_item_toggle(
+        party_tp,
+        search_roi=(640, 635, 320, 85),
+        icon_template=hook.storm_pod_icon_template,
+        on_template=hook.on_template,
+        off_template=hook.off_template,
+    )
+    assert det_tp.found and det_tp.is_on is False
+    assert not det_st.found
+
+    # On repeat_quest_teapot_01.png, BOTH storm pod (ON) and teapot (OFF) are detected!
+    clicks: list[tuple[int, int]] = []
+    res = hook.ensure_repeat_toggles(
+        repeat_img, click_fn=lambda x, y: (clicks.append((x, y)) or True)
+    )
+    assert res == {"teapot": True, "storm_pod": False}
+    # Clicked storm pod (to turn OFF) and teapot (to turn ON)
+    assert len(clicks) == 2
+    assert clicks[0][0] < 640  # left toggle = storm pod
+    assert clicks[1][0] > 700  # right toggle = teapot
+
+
+def test_party_carousel_waits_for_teapot_frame_and_avoids_bug08() -> None:
+    """Party slot showing Storm Pod (ON) must wait for Teapot frame instead of false ON."""
+    party_tp = FIXTURES_DIR / "party/party_01.png"
+    if not party_tp.is_file():
+        pytest.skip("Real party fixture unavailable")
+    frame_tp = cv2.imread(str(party_tp))
+    assert frame_tp is not None
+    # Create a frame where bottom slot does NOT contain the teapot icon.
+    frame_other = frame_tp.copy()
+    frame_other[635:720, 640:960] = 0
+
+    hook = TeapotHook.from_outer_dir(OUTER_DIR, teapot_mode=ToggleMode.ON, max_teapots=1)
+    # Single-frame check on non-teapot frame must NOT report armed (fixes BUG-08)
+    clicks: list[tuple[int, int]] = []
+    assert hook.ensure_teapot_state(frame_other, click_fn=lambda x, y: True) is False
+    assert hook.current_run_armed is False
+
+    # Carousel polling: frame 1 shows non-teapot, frame 2 flips to teapot (OFF) -> clicks once!
+    frames = iter([frame_other, frame_tp])
+    now = [0.0]
+
+    def _sleep(sec: float) -> None:
+        now[0] += sec
+
+    res = hook.ensure_party_toggles(
+        screencap_fn=lambda: next(frames, frame_tp),
+        click_fn=lambda x, y: (clicks.append((x, y)) or True),
+        sleeper=_sleep,
+        clock=lambda: now[0],
+    )
+    assert res["teapot"] is True
+    assert len(clicks) == 1
+
+
+# ---------------------------------------------------------------------------
+# 2. BUG-01 + BUG-04 + BUG-05 + REQ-08: Repeat close, start-on-repeat, first-clear, waves
+# ---------------------------------------------------------------------------
+
+
+def test_repeat_action_start_on_repeat_does_not_overcount_and_closes_on_stop() -> None:
+    stats = RunStats()
+    ctrl = _FakeController()
+    ctx = _FakeContext(ctrl)
+    completed_calls: list[tuple[int, bool]] = []
+
+    action = _M1RepeatQuotaAction(
+        stats,
+        max_runs=1,
+        on_run_completed=lambda idx, cont: completed_calls.append((idx, cont)),
+        close_repeat_on_stop=True,
+        require_battle_turn_to_count=True,
+    )
+    argv = SimpleNamespace(node_name="Result_RepeatQuest", box=(715, 555, 250, 62))
+
+    # 1) Starting directly on Repeat Quest dialog (turns_played == 0): must NOT count run 1!
+    res1 = action.run(ctx, argv)
+    assert res1.success is True
+    assert stats.completed_runs == 0
+    assert completed_calls == []
+    assert ctrl.clicks == [(840, 586)]  # clicked Repeat Quest button
+    assert ctx.overridden == []
+
+    # 2) Simulate playing 3 battle turns, then hitting Repeat Quest again:
+    stats.turns_played = 3
+    res2 = action.run(ctx, argv)
+    assert res2.success is True
+    assert stats.completed_runs == 1
+    assert completed_calls == [(1, False)]
+    assert ctx.overridden == [("Result_RepeatQuest", ["OuterLoop_Stop"])]
+    # REQ-08: clicked Close button to return to quest list!
+    assert ctrl.clicks[-1] == REPEAT_CLOSE_BUTTON_720P
+
+
+def test_first_clear_action_counts_run_and_continues_or_stops() -> None:
+    stats = RunStats(turns_played=3)
+    ctrl = _FakeController()
+    ctx = _FakeContext(ctrl)
+    action = _M46FirstClearDoneAction(
+        stats,
+        max_runs=2,
+        auto_enter_last_quest=True,
+    )
+    argv = SimpleNamespace(node_name="Result_FirstClearBackToMenu", box=(622, 118, 102, 30))
+
+    # Run 1 of 2: clicks top '上次执行' quest card and routes to OuterLoop_Start
+    res1 = action.run(ctx, argv)
+    assert res1.success is True
+    assert stats.completed_runs == 1
+    assert ctrl.clicks == [LAST_PLAYED_QUEST_CARD_720P]
+    assert ctx.overridden == [("Result_FirstClearBackToMenu", ["OuterLoop_Start"])]
+
+    # Run 2 of 2: stops cleanly at OuterLoop_Stop
+    res2 = action.run(ctx, argv)
+    assert res2.success is True
+    assert stats.completed_runs == 2
+    assert ctx.overridden[-1] == ("Result_FirstClearBackToMenu", ["OuterLoop_Stop"])
+
+
+def test_telemetry_hook_uses_waves_from_run_completed_payload(tmp_path: Path) -> None:
+    with TelemetryStore(tmp_path / "t.db") as store:
+        bus = HookBus()
+        hook = TelemetryHook(store)
+        bus.register(hook)
+        bus.emit(HookEvent(event_type=HookEventType.SESSION_START, payload={"plan_name": "p"}))
+        sid = hook.active_session_id
+        assert sid
+        bus.emit(HookEvent(event_type=HookEventType.RUN_START, session_id=sid, run_index=1))
+        bus.emit(
+            HookEvent(
+                event_type=HookEventType.RUN_COMPLETED,
+                session_id=sid,
+                run_index=1,
+                payload={"turns": 3, "waves": 3, "teapot_used": False},
+            )
+        )
+        runs = store.list_runs(sid)
+        assert len(runs) == 1
+        assert runs[0].waves == 3
+        assert runs[0].turns == 3
+
+
+def test_outer_loop_pipeline_contains_m46_nodes() -> None:
+    res = load_resource_stack(default_resource_dirs(PROJECT_ROOT, server="cn"))
+    nodes = set(res.node_list)
+    assert "QuestList_ClickLastPlayed" in nodes
+    assert "Result_FirstClearBackToMenu" in nodes
+
+
+# ---------------------------------------------------------------------------
+# 3. REQ-02: Auto-launcher boot classification & advance loop
+# ---------------------------------------------------------------------------
+
+
+def test_launcher_classify_and_advance_boot_to_home() -> None:
+    # 1) Logo/title screen -> tap safe area
+    act, pt, _ = classify_boot_screen((OcrBox("TOUCH SCREEN", 520, 610, 240, 30),))
+    assert act == "tap" and pt == (640, 560)
+
+    # 2) Resource update confirmation dialog -> click confirm button
+    update_boxes = (
+        OcrBox("需要下载更新数据 120MB", 420, 260, 440, 40),
+        OcrBox("取消", 400, 500, 120, 45),
+        OcrBox("确定", 760, 500, 120, 45),
+    )
+    act2, pt2, cue2 = classify_boot_screen(update_boxes)
+    assert act2 == "confirm" and cue2 == "确定" and pt2 == (820, 522)
+
+    # 3) Home/quest screen -> enter home!
+    home_boxes = (OcrBox("每日任务", 950, 30, 180, 45), OcrBox("上次执行", 622, 118, 102, 30))
+    act3, pt3, cue3 = classify_boot_screen(home_boxes)
+    assert act3 == "home" and pt3 is None and cue3 == "每日任务"
+
+    # End-to-end loop with mock OCR: title -> update confirm -> home
+    ocr = _MockOcr([(OcrBox("FGO", 580, 120, 120, 40),), update_boxes, home_boxes])
+    clicks: list[tuple[int, int]] = []
+    dummy = np.zeros((720, 1280, 3), dtype=np.uint8)
+    result = advance_boot_to_home(
+        screencap_fn=lambda: dummy,
+        click_fn=lambda x, y: (clicks.append((x, y)) or True),
+        ocr_engine=ocr,
+        config=LaunchConfig(enter_home_timeout_sec=10.0, poll_interval_sec=0.0),
+    )
+    assert result.entered_home is True
+    assert result.taps_sent == 2
+    assert result.confirmations_clicked == 1
+    assert clicks == [(640, 560), (820, 522)]
+
+
+# ---------------------------------------------------------------------------
+# 4. REQ-03: Auto-disable unexpected Skill Confirmation dialog
+# ---------------------------------------------------------------------------
+
+
+def test_auto_disable_skill_confirm_helpers_and_action_flow() -> None:
+    confirm_boxes = (
+        OcrBox("是否使用技能？", 480, 250, 320, 40),
+        OcrBox("取消", 400, 410, 100, 40),
+        OcrBox("使用", 780, 410, 100, 40),
+    )
+    assert detect_skill_confirm_dialog(confirm_boxes) == (450, 430)
+    assert detect_skill_confirm_dialog((OcrBox("战斗速度", 900, 50, 120, 30),)) is None
+
+    settings_boxes = (
+        OcrBox("技能使用确认", 220, 320, 200, 36),
+        OcrBox("开", 720, 320, 70, 36),
+        OcrBox("关", 860, 320, 70, 36),
+        OcrBox("关闭", 590, 610, 100, 40),
+    )
+    assert find_skill_confirm_setting_toggle(settings_boxes) == (895, 338)
+
+    # Full action flow when auto_disable_skill_confirm=True
+    plan = BattlePlan(
+        name="t",
+        waves=(
+            WavePlan(
+                turns=(
+                    TurnPlan(
+                        actions=(
+                            ServantSkillAction(servant=1, skill=1),
+                            AttackAction(nps=()),
+                        )
+                    ),
+                )
+            ),
+        ),
+    )
+    ocr = _MockOcr(
+        [
+            confirm_boxes,
+            (OcrBox("战斗设置", 580, 280, 140, 40),),
+            settings_boxes,
+        ]
+    )
+    session = BattleSession.from_battle_dir(
+        plan,
+        action_delay_sec=0.0,
+        idle_poll_interval_sec=0.0,
+        skill_confirmation=False,
+        auto_disable_skill_confirm=True,
+        ocr_engine=ocr,
+        no_speedup_tap=True,
+    )
+    ctrl = _FakeController()
+    ctx = _FakeContext(ctrl)
+    turn_action = FgoM2BattleTurnAction(session)
+    turn_action._execute_action(ctx, ServantSkillAction(servant=1, skill=1))
+
+    # Expected: skill (1,1) -> cancel confirm -> menu -> settings -> OFF -> close -> re-tap (1,1)
+    assert ctrl.clicks[0] == BattleCoords720p.SERVANT_SKILLS[(1, 1)]
+    assert (450, 430) in ctrl.clicks
+    assert BattleCoords720p.BATTLE_MENU_BUTTON in ctrl.clicks
+    assert (895, 338) in ctrl.clicks
+    assert ctrl.clicks[-1] == BattleCoords720p.SERVANT_SKILLS[(1, 1)]
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI smoke tests for M4.6 flags & subcommands
+# ---------------------------------------------------------------------------
+
+
+def test_cli_m46_flags_and_dry_check(capsys) -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "--dry-check",
+            "--project-root",
+            str(PROJECT_ROOT),
+            "--fga-cmd",
+            "a,#,b,#,c",
+            "--support-name",
+            "Archetype: Earth",
+            "--support-ascension",
+            "arcueid_s2",
+            "--support-mlb-mode",
+            "non_mlb_only",
+            "--support-min-level",
+            "120",
+            "--support-min-np",
+            "5",
+            "--support-min-class-score",
+            "62",
+            "--support-min-append",
+            "0,10,0,0,10",
+            "--stop-on-bond-9",
+            "--storm-pod",
+            "off",
+            "--close-repeat-on-stop",
+            "--auto-disable-skill-confirm",
+        ]
+    )
+    assert args.support_name == ["Archetype: Earth"]
+    assert args.support_mlb_mode == "non_mlb_only"
+    assert args.stop_on_bond_9 is True
+    assert args.storm_pod == "off"
+    assert args.close_repeat_on_stop is True
+
+    rc = main(
+        [
+            "run",
+            "--dry-check",
+            "--project-root",
+            str(PROJECT_ROOT),
+            "--fga-cmd",
+            "a,#,b,#,c",
+            "--support-name",
+            "Archetype: Earth",
+            "--support-mlb-mode",
+            "non_mlb_only",
+            "--stop-on-bond-9",
+            "--storm-pod",
+            "off",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Dry check OK" in out
+    assert "bond9=True" in out
+    assert "storm_pod=off" in out

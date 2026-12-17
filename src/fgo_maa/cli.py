@@ -17,17 +17,22 @@ from pydantic import ValidationError
 
 from fgo_maa.controllers import (
     ControllerMode,
+    LaunchConfig,
     PlayToolsClient,
     PlayToolsError,
+    advance_boot_to_home,
     analyze_frame,
     create_controller,
     discover_playcover_windows,
+    launch_playcover_app,
     select_fgo_window,
+    wait_for_fgo_window,
 )
 from fgo_maa.domain.game_data import GameDataCatalog
 from fgo_maa.domain.plan import BattlePlan, PlanParseError
 from fgo_maa.domain.refill_policy import AppleKind, RefillPolicy
 from fgo_maa.domain.support_policy import (
+    MlbFilterMode,
     SupportClass,
     SupportPolicy,
     SupportSelectionMode,
@@ -47,11 +52,14 @@ from fgo_maa.hooks import (
     DropStopConfig,
     DropStopTarget,
     StuckWatchdogConfig,
+    ToggleMode,
 )
 from fgo_maa.importers import (
     import_chaldea_config,
+    import_chaldea_share_url,
     import_fga_config,
     is_chaldea_format,
+    is_chaldea_share_url,
     load_plan_yaml,
     parse_fga_command,
 )
@@ -285,10 +293,38 @@ def _cmd_crop(args: argparse.Namespace) -> int:
     return 0
 
 
-def _load_plan_from_args(plan_path: str | None, fga_cmd: str | None) -> BattlePlan | None:
-    if plan_path and fga_cmd is not None:
-        raise PlanParseError("Cannot specify both --plan and --fga-cmd")
+def _try_load_default_catalog(project_root: Path | None = None) -> GameDataCatalog | None:
+    root = (project_root or Path(".")).resolve()
+    servant_path = root / "refs/BBC/BBchannel/servant_info_CH.json"
+    master_path = root / "refs/BBC/BBchannel/master_info.json"
+    if not servant_path.is_file():
+        return None
+    try:
+        return GameDataCatalog.from_bbchannel_files(
+            servant_path=servant_path,
+            master_path=master_path if master_path.is_file() else None,
+        )
+    except Exception:
+        return None
+
+
+def _load_plan_from_args(
+    plan_path: str | None,
+    fga_cmd: str | None,
+    chaldea_url: str | None = None,
+    *,
+    project_root: Path | None = None,
+) -> BattlePlan | None:
+    provided = sum(x is not None for x in (plan_path, fga_cmd, chaldea_url))
+    if provided > 1:
+        raise PlanParseError("Specify at most one of --plan, --fga-cmd, or --chaldea-url")
+    if chaldea_url is not None:
+        catalog = _try_load_default_catalog(project_root)
+        return import_chaldea_share_url(chaldea_url, catalog=catalog)
     if plan_path:
+        if is_chaldea_share_url(plan_path):
+            catalog = _try_load_default_catalog(project_root)
+            return import_chaldea_share_url(plan_path, catalog=catalog)
         path = Path(plan_path)
         if path.suffix.lower() in {".fga", ".json"}:
             try:
@@ -298,7 +334,8 @@ def _load_plan_from_args(plan_path: str | None, fga_cmd: str | None) -> BattlePl
             if not isinstance(raw, dict):
                 raise PlanParseError("JSON battle plan must have an object at the top level")
             if is_chaldea_format(raw):
-                return import_chaldea_config(raw)
+                catalog = _try_load_default_catalog(project_root)
+                return import_chaldea_config(raw, catalog=catalog)
             return import_fga_config(raw)
         return load_plan_yaml(path)
     if fga_cmd is not None:
@@ -308,12 +345,20 @@ def _load_plan_from_args(plan_path: str | None, fga_cmd: str | None) -> BattlePl
 
 def _cmd_validate_plan(args: argparse.Namespace) -> int:
     try:
-        plan = _load_plan_from_args(args.plan, args.fga_cmd)
+        plan = _load_plan_from_args(
+            args.plan,
+            args.fga_cmd,
+            getattr(args, "chaldea_url", None),
+            project_root=Path(getattr(args, "project_root", ".")),
+        )
     except PlanParseError as exc:
         print(f"INVALID PLAN: {exc}", file=sys.stderr)
         return 1
     if plan is None:
-        print("ERROR: provide --plan <file> or --fga-cmd <dsl>", file=sys.stderr)
+        print(
+            "ERROR: provide --plan <file>, --fga-cmd <dsl>, or --chaldea-url <url>",
+            file=sys.stderr,
+        )
         return 1
 
     print(f"Plan OK: {plan.name!r} | party={plan.party} | waves={len(plan.waves)}")
@@ -345,46 +390,166 @@ def _build_support_policy_override(
     args: argparse.Namespace,
     plan: BattlePlan | None,
 ) -> SupportPolicy | None:
+    support_name = getattr(args, "support_name", []) or []
+    support_ascension = getattr(args, "support_ascension", []) or []
+    support_mlb_mode = getattr(args, "support_mlb_mode", None)
+    support_min_level = getattr(args, "support_min_level", None)
+    support_min_np = getattr(args, "support_min_np", None)
+    support_min_class_score = getattr(args, "support_min_class_score", None)
+    support_min_append = getattr(args, "support_min_append", None)
+
     has_cli_override = any(
         [
             args.support_mode is not None,
             args.support_class is not None,
             bool(args.support_servant),
+            bool(support_name),
+            bool(support_ascension),
             bool(args.support_ce),
             args.support_mlb,
+            support_mlb_mode is not None,
             args.support_friends_only,
+            support_min_level is not None,
+            support_min_np is not None,
+            support_min_class_score is not None,
+            support_min_append is not None,
         ]
     )
     if not has_cli_override:
         return plan.support if plan is not None else None
     base = plan.support if (plan is not None and plan.support is not None) else SupportPolicy()
     updates: dict[str, object] = {}
+    has_preferred_filter = any(
+        [
+            bool(args.support_servant),
+            bool(support_name),
+            bool(support_ascension),
+            bool(args.support_ce),
+            args.support_mlb,
+            support_mlb_mode is not None,
+            args.support_friends_only,
+            support_min_level is not None,
+            support_min_np is not None,
+            support_min_class_score is not None,
+            support_min_append is not None,
+        ]
+    )
     if args.support_mode is not None:
         updates["mode"] = SupportSelectionMode(args.support_mode)
-    elif args.support_servant or args.support_ce or args.support_mlb or args.support_friends_only:
+    elif has_preferred_filter:
         updates["mode"] = SupportSelectionMode.PREFERRED
     if args.support_class is not None:
         updates["support_class"] = SupportClass(args.support_class)
     if args.support_servant:
         updates["servants"] = tuple(args.support_servant)
+    if support_name:
+        updates["servant_names"] = tuple(support_name)
+    if support_ascension:
+        updates["ascension_portraits"] = tuple(support_ascension)
     if args.support_ce:
         updates["craft_essences"] = tuple(args.support_ce)
-    if args.support_mlb:
+    if support_mlb_mode is not None:
+        mode_val = MlbFilterMode(support_mlb_mode)
+        updates["mlb_mode"] = mode_val
+        updates["mlb_only"] = mode_val is MlbFilterMode.MLB_ONLY
+    elif args.support_mlb:
         updates["mlb_only"] = True
+        updates["mlb_mode"] = MlbFilterMode.MLB_ONLY
     if args.support_friends_only:
         updates["friends_only"] = True
-    return base.model_copy(update=updates)
+    if support_min_level is not None:
+        updates["min_servant_level"] = int(support_min_level)
+    if support_min_np is not None:
+        updates["min_np_level"] = int(support_min_np)
+    if support_min_class_score is not None:
+        updates["min_class_score"] = int(support_min_class_score)
+    if support_min_append is not None:
+        vals = tuple(int(tok.strip()) for tok in support_min_append.split(",") if tok.strip())
+        if len(vals) != 5:
+            raise PlanParseError("--support-min-append must have exactly 5 comma-separated ints")
+        updates["min_append_levels"] = vals
+    return SupportPolicy.model_validate({**base.model_dump(), **updates})
+
+
+def _ensure_game_launched(
+    *,
+    mode: ControllerMode,
+    bundle_id: str,
+    window_keyword: str | None,
+    address: str | None,
+    window_id: int | None,
+    enter_home_timeout_sec: float = 120.0,
+) -> tuple[object, object]:
+    """Launch PlayCover FGO if not running, wait for window, and tap through boot until home."""
+    target = select_fgo_window(discover_playcover_windows(), keyword=window_keyword)
+    if target is None or not target.playtools_address:
+        print(f"Launching {bundle_id} via macOS LaunchServices...")
+        launch_playcover_app(bundle_id)
+        target = wait_for_fgo_window(window_keyword=window_keyword, timeout_sec=45.0)
+        if target is None:
+            raise RuntimeError("FGO window did not appear after launch")
+
+    ctrl, picked = connect_live_controller(
+        mode=mode,
+        playtools_address=address or target.playtools_address,
+        window_id=window_id if window_id is not None else target.window_id,
+        window_keyword=window_keyword,
+    )
+
+    def _screencap():
+        if ctrl.post_screencap().wait().succeeded:
+            return ctrl.cached_image
+        return None
+
+    def _click(x: int, y: int) -> bool:
+        return bool(ctrl.post_click(x, y).wait().succeeded)
+
+    result = advance_boot_to_home(
+        screencap_fn=_screencap,
+        click_fn=_click,
+        config=LaunchConfig(
+            bundle_id=bundle_id,
+            window_keyword=window_keyword,
+            enter_home_timeout_sec=enter_home_timeout_sec,
+        ),
+    )
+    print(
+        f"Auto-launch: entered_home={result.entered_home} | reason={result.reason} | "
+        f"taps={result.taps_sent} | confirms={result.confirmations_clicked}"
+    )
+    return ctrl, picked
+
+
+def _cmd_launch(args: argparse.Namespace) -> int:
+    try:
+        _ensure_game_launched(
+            mode=ControllerMode(args.mode),
+            bundle_id=args.bundle_id,
+            window_keyword=args.window_keyword,
+            address=args.address,
+            window_id=args.window_id,
+            enter_home_timeout_sec=args.timeout,
+        )
+    except Exception as exc:
+        print(f"ERROR launching FGO: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
     project_root = Path(args.project_root).resolve()
     resource_dirs = default_resource_dirs(project_root, server=args.server)
     try:
-        plan = _load_plan_from_args(args.plan, args.fga_cmd)
-    except PlanParseError as exc:
-        print(f"ERROR loading battle plan: {exc}", file=sys.stderr)
+        plan = _load_plan_from_args(
+            args.plan,
+            args.fga_cmd,
+            args.chaldea_url,
+            project_root=project_root,
+        )
+        support_policy = _build_support_policy_override(args, plan)
+    except (PlanParseError, ValidationError, ValueError) as exc:
+        print(f"ERROR loading battle plan/support policy: {exc}", file=sys.stderr)
         return 1
-    support_policy = _build_support_policy_override(args, plan)
     support_templates_dir = (
         Path(args.support_templates_dir).resolve()
         if args.support_templates_dir
@@ -404,11 +569,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
 
     bond_guard: BondGuardConfig | None = None
-    if args.stop_on_max_bond:
+    if args.stop_on_max_bond or args.stop_on_bond_9:
         ignored = tuple(
             int(tok.strip()) for tok in (args.ignore_bond_slots or "").split(",") if tok.strip()
         )
-        bond_guard = BondGuardConfig(enabled=True, ignore_slots=ignored)
+        bond_guard = BondGuardConfig(
+            enabled=True,
+            stop_on_bond_9=args.stop_on_bond_9,
+            bond_9_min_next_exp=args.bond_9_min_next_exp,
+            ignore_slots=ignored,
+        )
 
     drop_stop: DropStopConfig | None = None
     drop_templates: dict[str, Path] = {}
@@ -437,6 +607,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         else None
     )
 
+    teapot_mode = ToggleMode(args.teapot_mode) if args.teapot_mode else None
+    storm_pod_mode = ToggleMode(args.storm_pod)
+
     if args.dry_check:
         res = load_resource_stack(resource_dirs)
         nodes = res.node_list
@@ -445,7 +618,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f"nodes={len(nodes)} | plan={plan.name if plan else None} | "
             f"support={support_policy.mode.value if support_policy else 'first'} | "
             f"refill={refill_policy.preferred_apples if refill_policy else 'off'} | "
-            f"bond_guard={bool(bond_guard)} | drop_stop={len(drop_templates)}"
+            f"bond_guard={bool(bond_guard)} | bond9={args.stop_on_bond_9} | "
+            f"storm_pod={storm_pod_mode.value} | drop_stop={len(drop_templates)}"
         )
         if args.entry not in nodes:
             print(
@@ -456,12 +630,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"Entry node {args.entry!r} verified.")
         return 0
 
-    ctrl, picked = connect_live_controller(
-        mode=ControllerMode(args.mode),
-        playtools_address=args.address,
-        window_id=args.window_id,
-        window_keyword=args.window_keyword,
-    )
+    if args.auto_launch:
+        ctrl, picked = _ensure_game_launched(
+            mode=ControllerMode(args.mode),
+            bundle_id=args.launch_bundle_id,
+            window_keyword=args.window_keyword,
+            address=args.address,
+            window_id=args.window_id,
+        )
+    else:
+        ctrl, picked = connect_live_controller(
+            mode=ControllerMode(args.mode),
+            playtools_address=args.address,
+            window_id=args.window_id,
+            window_keyword=args.window_keyword,
+        )
     print(
         f"Connected ({args.mode}) to "
         f"{picked.window_title if picked else args.address or args.window_id}"
@@ -487,6 +670,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             drop_templates=drop_templates,
             watchdog=watchdog_cfg,
             skill_confirmation=args.skill_confirm,
+            auto_disable_skill_confirm=args.auto_disable_skill_confirm,
             jitter_px=args.jitter_px,
             jitter_sec=args.jitter_sec,
             no_speedup_tap=args.no_speedup_tap,
@@ -494,6 +678,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             telemetry_db=Path(args.telemetry_db),
             teapot=args.teapot,
             max_teapots=args.max_teapots,
+            teapot_mode=teapot_mode,
+            storm_pod_mode=storm_pod_mode,
+            max_storm_pods=args.max_storm_pods,
+            close_repeat_on_stop=args.close_repeat_on_stop,
+            auto_enter_last_quest=not args.no_auto_enter_last_quest,
         ),
         controller=ctrl,
     )
@@ -740,8 +929,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Max runs before clean stop (default: 1)",
     )
-    run.add_argument("--plan", help="Path to YAML or .fga/.json battle plan")
+    run.add_argument("--plan", help="Path to YAML, .fga/.json, or Chaldea Laplace share URL")
     run.add_argument("--fga-cmd", help="Inline FGA AutoSkill command string, e.g. 'a1b14,#,5,#,6'")
+    run.add_argument(
+        "--chaldea-url",
+        help="Chaldea Laplace share URL (https://link.chaldea.center/laplace/share?data=...)",
+    )
     run.add_argument(
         "--support-mode",
         choices=[m.value for m in SupportSelectionMode],
@@ -759,6 +952,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Preferred support servant template name (repeatable)",
     )
     run.add_argument(
+        "--support-name",
+        action="append",
+        default=[],
+        help="Preferred support servant name matched via OCR (repeatable, e.g. 'Archetype: Earth')",
+    )
+    run.add_argument(
+        "--support-ascension",
+        action="append",
+        default=[],
+        help="Optional specific ascension portrait template name (repeatable)",
+    )
+    run.add_argument(
         "--support-ce",
         action="append",
         default=[],
@@ -768,6 +973,30 @@ def build_parser() -> argparse.ArgumentParser:
         "--support-mlb",
         action="store_true",
         help="Require MLB (limit-broken) CE on support",
+    )
+    run.add_argument(
+        "--support-mlb-mode",
+        choices=[m.value for m in MlbFilterMode],
+        help="3-state MLB filter: any / mlb_only / non_mlb_only",
+    )
+    run.add_argument(
+        "--support-min-level",
+        type=int,
+        help="Minimum support servant level matched via OCR (e.g. 120)",
+    )
+    run.add_argument(
+        "--support-min-np",
+        type=int,
+        help="Minimum support NP level 1..5 matched via OCR",
+    )
+    run.add_argument(
+        "--support-min-class-score",
+        type=int,
+        help="Minimum Class Score / Star Chart value (e.g. 62)",
+    )
+    run.add_argument(
+        "--support-min-append",
+        help="Minimum 5 append skill levels comma-separated, e.g. '0,10,0,0,10'",
     )
     run.add_argument(
         "--support-friends-only",
@@ -784,15 +1013,57 @@ def build_parser() -> argparse.ArgumentParser:
         help="Set if in-game skill confirmation dialog is enabled",
     )
     run.add_argument(
+        "--auto-disable-skill-confirm",
+        action="store_true",
+        help="If a skill confirmation dialog pops up unexpectedly, disable it in Battle Settings",
+    )
+    run.add_argument(
         "--teapot",
         action="store_true",
         help="Auto-enable Starlight Teapot (星见茶壶) before entering battle",
+    )
+    run.add_argument(
+        "--teapot-mode",
+        choices=[m.value for m in ToggleMode],
+        help="Explicit Starlight Teapot toggle policy (ignore / on / off)",
     )
     run.add_argument(
         "--max-teapots",
         type=int,
         default=0,
         help="Max teapots to consume in this session (0 = unlimited)",
+    )
+    run.add_argument(
+        "--storm-pod",
+        choices=[m.value for m in ToggleMode],
+        default=ToggleMode.IGNORE.value,
+        help="Storm Pod / 星光之砂 toggle policy (ignore / on / off)",
+    )
+    run.add_argument(
+        "--max-storm-pods",
+        type=int,
+        default=0,
+        help="Max Storm Pods to consume in this session (0 = unlimited)",
+    )
+    run.add_argument(
+        "--close-repeat-on-stop",
+        action="store_true",
+        help="Click Close on the Repeat Quest dialog when stopping to return to quest list",
+    )
+    run.add_argument(
+        "--no-auto-enter-last-quest",
+        action="store_true",
+        help="Disable auto-clicking top '上次执行' quest row when starting from quest list",
+    )
+    run.add_argument(
+        "--auto-launch",
+        action="store_true",
+        help="Launch PlayCover FGO and tap through update popups until home screen before running",
+    )
+    run.add_argument(
+        "--launch-bundle-id",
+        default="com.bilibili.fatego",
+        help="Bundle ID to open when --auto-launch is set (default: com.bilibili.fatego)",
     )
     run.add_argument(
         "--telemetry-db",
@@ -823,6 +1094,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--stop-on-max-bond",
         action="store_true",
         help="Stop cleanly after finishing a run if any non-ignored servant hits max bond",
+    )
+    run.add_argument(
+        "--stop-on-bond-9",
+        action="store_true",
+        help="Stop cleanly after finishing a run if any non-ignored servant hits Bond 9",
+    )
+    run.add_argument(
+        "--bond-9-min-next-exp",
+        type=int,
+        default=180_000,
+        help="Min NEXT bond EXP required by OCR to confirm Bond 9->10 (default: 180000)",
     )
     run.add_argument(
         "--ignore-bond-slots",
@@ -874,11 +1156,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     val = subparsers.add_parser(
         "validate-plan",
-        help="Parse and inspect a YAML, FGA (.fga/.json), or Chaldea JSON battle plan",
+        help="Parse and inspect a YAML, FGA (.fga/.json), Chaldea JSON, or Laplace share URL",
     )
-    val.add_argument("--plan", help="Path to YAML, .fga, or Chaldea .json battle plan")
+    val.add_argument("--plan", help="Path to YAML, .fga, Chaldea .json, or Laplace share URL")
     val.add_argument("--fga-cmd", help="Inline FGA AutoSkill command string")
+    val.add_argument("--chaldea-url", help="Chaldea Laplace share URL")
+    val.add_argument("--project-root", default=".", help="Project root for metadata DB lookup")
     val.set_defaults(func=_cmd_validate_plan)
+
+    launch = subparsers.add_parser(
+        "launch",
+        help="Launch PlayCover FGO and click through logos/update confirmations until home",
+    )
+    launch.add_argument("--bundle-id", default="com.bilibili.fatego")
+    launch.add_argument("--mode", choices=["hybrid", "playcover", "macos"], default="hybrid")
+    launch.add_argument("--address", help="PlayTools TCP address override")
+    launch.add_argument("--window-id", type=int, help="macOS CGWindowID override")
+    launch.add_argument("--window-keyword", help="Substring to match target window")
+    launch.add_argument("--timeout", type=float, default=120.0, help="Max seconds to wait for home")
+    launch.set_defaults(func=_cmd_launch)
 
     stats = subparsers.add_parser(
         "stats",

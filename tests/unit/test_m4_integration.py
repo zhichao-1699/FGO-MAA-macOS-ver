@@ -121,7 +121,10 @@ def test_teapot_detector_on_live_party_fixture():
     action = _M4PartyStartAction(hook, bus, lambda: sid, lambda: 1)
     res = action.run(ctx, SimpleNamespace(node_name="Party_StartQuest", box=(1080, 620, 180, 80)))
     assert res.success is True
-    assert ctrl.clicks == [TeapotCoords720p.TOGGLE_BUTTON, (1170, 660)]
+    assert len(ctrl.clicks) == 2
+    assert abs(ctrl.clicks[0][0] - TeapotCoords720p.TOGGLE_BUTTON[0]) <= 2
+    assert abs(ctrl.clicks[0][1] - TeapotCoords720p.TOGGLE_BUTTON[1]) <= 2
+    assert ctrl.clicks[1] == (1170, 660)
 
     bus.emit(
         HookEvent(

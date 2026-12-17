@@ -17,6 +17,7 @@ from fgo_maa.domain.support_policy import (
     SupportPolicy,
     SupportSelectionStateMachine,
 )
+from fgo_maa.vision.ocr import AppleVisionOcrEngine, OcrEngine
 from fgo_maa.vision.support_scanner import (
     SupportScreenScanner,
     TemplateWithMask,
@@ -108,22 +109,44 @@ class SupportSession:
         *,
         support_image_dir: Path | None = None,
         user_templates_dir: Path | None = None,
+        ocr_engine: OcrEngine | None = None,
         action_delay_sec: float = 0.45,
         scroll_settle_sec: float = 0.55,
         refresh_settle_sec: float = 1.4,
     ) -> SupportSession:
-        scanner = SupportScreenScanner.from_support_dir(support_image_dir)
+        needs_ocr = _policy_needs_ocr(policy)
+        effective_ocr = (
+            ocr_engine
+            if ocr_engine is not None
+            else (AppleVisionOcrEngine() if needs_ocr else None)
+        )
+        scanner = SupportScreenScanner.from_support_dir(
+            support_image_dir, ocr_engine=effective_ocr
+        )
         servant_root = user_templates_dir / "servants" if user_templates_dir else None
         ce_root = user_templates_dir / "ces" if user_templates_dir else None
+        all_servant_templates = tuple(
+            dict.fromkeys((*policy.servants, *policy.ascension_portraits))
+        )
         return cls(
             policy=policy,
             scanner=scanner,
-            servant_templates=load_named_templates(servant_root, policy.servants),
+            servant_templates=load_named_templates(servant_root, all_servant_templates),
             ce_templates=load_named_templates(ce_root, policy.craft_essences),
             action_delay_sec=action_delay_sec,
             scroll_settle_sec=scroll_settle_sec,
             refresh_settle_sec=refresh_settle_sec,
         )
+
+
+def _policy_needs_ocr(policy: SupportPolicy) -> bool:
+    return bool(
+        policy.servant_names
+        or policy.min_servant_level > 0
+        or policy.min_np_level > 0
+        or policy.min_class_score > 0
+        or any(level > 0 for level in policy.min_append_levels)
+    )
 
 
 def _screencap_fresh(context: Context):
@@ -183,6 +206,7 @@ class FgoM3SupportSelectAction(CustomAction):
                 img,
                 servant_templates=self._session.servant_templates,
                 ce_templates=self._session.ce_templates,
+                enable_ocr=_policy_needs_ocr(self._session.policy),
             )
             now = self._session.clock()
             decision = self._session.state_machine.decide(snapshot, now=now)

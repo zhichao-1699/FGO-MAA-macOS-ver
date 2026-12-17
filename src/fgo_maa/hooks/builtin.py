@@ -66,6 +66,7 @@ class TelemetryHook:
             case HookEventType.RUN_COMPLETED:
                 duration = payload.get("duration_sec")
                 turns = payload.get("turns")
+                waves = payload.get("waves")
                 self.store.record_run(
                     self.active_session_id or event.session_id,
                     run_index=event.run_index,
@@ -73,7 +74,7 @@ class TelemetryHook:
                     if duration is None
                     else duration,
                     turns=self._turns if turns is None else turns,
-                    waves=self._waves,
+                    waves=self._waves if waves is None else int(waves),
                     ap_spent=payload.get("ap_spent", 0),
                     teapot_used=bool(payload.get("teapot_used", self._teapot_used)),
                     status=payload.get("status", "completed"),

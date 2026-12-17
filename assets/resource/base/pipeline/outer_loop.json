@@ -20,7 +20,33 @@
       "Battle_SelectTempCards",
       "Result_DropsNext",
       "Result_Bond",
-      "Result_MasterExp"
+      "Result_MasterExp",
+      "QuestList_ClickLastPlayed"
+    ]
+  },
+
+  "QuestList_ClickLastPlayed": {
+    "doc": "M4.6 REQ-08: When starting from quest list, tap the top '上次执行' quest card.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/last_played.png"],
+        "roi": [580, 90, 200, 100],
+        "threshold": 0.85
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [780, 160, 140, 45]
+      }
+    },
+    "post_delay": 1500,
+    "next": [
+      "[JumpBack]Popup_ConnectionRetry",
+      "Refill_DetectedStop",
+      "Support_SelectFirst",
+      "Party_StartQuest"
     ]
   },
 
@@ -285,7 +311,30 @@
       "[JumpBack]Popup_CloseDialog",
       "Result_RepeatQuest",
       "[JumpBack]Popup_FriendRequest",
-      "Result_DropsNext"
+      "Result_DropsNext",
+      "Result_FirstClearBackToMenu"
+    ]
+  },
+
+  "Result_FirstClearBackToMenu": {
+    "doc": "M4.6 BUG-01: First-clear quests return to quest list without Repeat dialog; count run cleanly.",
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "template": ["outer/last_played.png"],
+        "roi": [580, 90, 200, 100],
+        "threshold": 0.85
+      }
+    },
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "FgoM46FirstClearDone"
+      }
+    },
+    "post_delay": 1000,
+    "next": [
+      "OuterLoop_Stop"
     ]
   },
 

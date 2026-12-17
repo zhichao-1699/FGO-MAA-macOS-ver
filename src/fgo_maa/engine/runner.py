@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,7 +52,9 @@ from fgo_maa.hooks import (
     StuckWatchdogConfig,
     TeapotHook,
     TelemetryHook,
+    ToggleMode,
 )
+from fgo_maa.vision.ocr import AppleVisionOcrEngine
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +96,9 @@ class RunnerConfig:
     drop_stop: DropStopConfig | None = None
     drop_templates: dict[str, Path] = field(default_factory=dict)
     watchdog: StuckWatchdogConfig | None = None
+    watchdog_poll_interval_sec: float = 2.0
     skill_confirmation: bool = False
+    auto_disable_skill_confirm: bool = False
     battle_action_delay_sec: float = 0.35
     jitter_px: int = 0
     jitter_sec: float = 0.0
@@ -102,6 +107,11 @@ class RunnerConfig:
     telemetry_db: Path = Path("debug/telemetry.db")
     teapot: bool = False
     max_teapots: int = 0
+    teapot_mode: ToggleMode | None = None
+    storm_pod_mode: ToggleMode = ToggleMode.IGNORE
+    max_storm_pods: int = 0
+    close_repeat_on_stop: bool = False
+    auto_enter_last_quest: bool = True
     extra_hooks: tuple[LifecycleHook, ...] = ()
     extra_override: dict[str, Any] = field(default_factory=dict)
 
@@ -231,7 +241,7 @@ class _M1TempPickCardsAction(CustomAction):
 
 
 class _M4PartyStartAction(CustomAction):
-    """Ensure Starlight Teapot toggle state before tapping Start Quest on Party screen."""
+    """Ensure Teapot & Storm Pod toggle states before tapping Start Quest on Party screen."""
 
     def __init__(
         self,
@@ -248,23 +258,29 @@ class _M4PartyStartAction(CustomAction):
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         ctrl = context.tasker.controller
-        teapot_armed = False
-        if ctrl.post_screencap().wait().succeeded and ctrl.cached_image is not None:
 
-            def _click(x: int, y: int) -> bool:
-                ok = bool(ctrl.post_click(x, y).wait().succeeded)
-                if ok:
-                    time.sleep(0.35)
-                return ok
+        def _screencap():
+            if ctrl.post_screencap().wait().succeeded:
+                return ctrl.cached_image
+            return None
 
-            teapot_armed = self._teapot.ensure_teapot_state(ctrl.cached_image, click_fn=_click)
+        def _click(x: int, y: int) -> bool:
+            ok = bool(ctrl.post_click(x, y).wait().succeeded)
+            if ok:
+                time.sleep(0.35)
+            return ok
+
+        armed = self._teapot.ensure_party_toggles(screencap_fn=_screencap, click_fn=_click)
 
         self._hook_bus.emit(
             HookEvent(
                 event_type=HookEventType.PARTY_ENTERED,
                 session_id=self._session_id_getter(),
                 run_index=self._run_index_getter(),
-                payload={"teapot_used": teapot_armed},
+                payload={
+                    "teapot_used": bool(armed.get("teapot", False)),
+                    "storm_pod_used": bool(armed.get("storm_pod", False)),
+                },
             )
         )
         box = argv.box
@@ -327,8 +343,12 @@ class _M45ResultDropsAction(CustomAction):
         return CustomAction.RunResult(success=bool(ok))
 
 
+REPEAT_CLOSE_BUTTON_720P: tuple[int, int] = (440, 586)
+LAST_PLAYED_QUEST_CARD_720P: tuple[int, int] = (850, 182)
+
+
 class _M1RepeatQuotaAction(CustomAction):
-    """Tracks completed runs on Repeat screen; clicks Repeat if under quota, else stops."""
+    """Tracks completed runs on Repeat screen; adjusts toggles, clicks Repeat or stops cleanly."""
 
     def __init__(
         self,
@@ -337,6 +357,9 @@ class _M1RepeatQuotaAction(CustomAction):
         on_new_run=None,
         on_run_completed=None,
         stop_guard_checker=None,
+        teapot_hook: TeapotHook | None = None,
+        close_repeat_on_stop: bool = False,
+        require_battle_turn_to_count: bool = False,
     ) -> None:
         super().__init__()
         self._stats = stats
@@ -344,12 +367,88 @@ class _M1RepeatQuotaAction(CustomAction):
         self._on_new_run = on_new_run
         self._on_run_completed = on_run_completed
         self._stop_guard_checker = stop_guard_checker
+        self._teapot_hook = teapot_hook
+        self._close_repeat_on_stop = close_repeat_on_stop
+        self._require_battle_turn_to_count = require_battle_turn_to_count
+        self._last_recorded_turns = 0
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        ctrl = context.tasker.controller
+        guard_reason = self._stop_guard_checker() if self._stop_guard_checker else ""
+        has_new_battle = self._stats.turns_played > self._last_recorded_turns
+
+        if has_new_battle or not self._require_battle_turn_to_count:
+            self._stats.completed_runs += 1
+            self._last_recorded_turns = self._stats.turns_played
+            quota_reached = self._max_runs > 0 and self._stats.completed_runs >= self._max_runs
+            will_continue = not guard_reason and not quota_reached
+            if self._on_run_completed is not None:
+                self._on_run_completed(self._stats.completed_runs, will_continue)
+        else:
+            # Started directly on Repeat Quest dialog (BUG-04): do not over-count run 0.
+            will_continue = not guard_reason
+
+        if not will_continue:
+            self._stats.stop_reason = (
+                guard_reason
+                or f"Reached max_runs ({self._stats.completed_runs}/{self._max_runs})"
+            )
+            if self._close_repeat_on_stop:
+                ctrl.post_click(*REPEAT_CLOSE_BUTTON_720P).wait()
+                time.sleep(0.45)
+            context.override_next(argv.node_name, ["OuterLoop_Stop"])
+            return CustomAction.RunResult(success=True)
+
+        if self._teapot_hook is not None:
+            if ctrl.post_screencap().wait().succeeded and ctrl.cached_image is not None:
+
+                def _click_toggle(x: int, y: int) -> bool:
+                    ok = bool(ctrl.post_click(x, y).wait().succeeded)
+                    if ok:
+                        time.sleep(0.35)
+                    return ok
+
+                self._teapot_hook.ensure_repeat_toggles(
+                    ctrl.cached_image, click_fn=_click_toggle
+                )
+
+        if self._on_new_run is not None:
+            self._on_new_run()
+
+        box = argv.box
+        cx = int(box[0] + box[2] // 2)
+        cy = int(box[1] + box[3] // 2)
+        ok = ctrl.post_click(cx, cy).wait().succeeded
+        return CustomAction.RunResult(success=bool(ok))
+
+
+class _M46FirstClearDoneAction(CustomAction):
+    """Handles first-clear quests that return to quest list without a Repeat Quest dialog."""
+
+    def __init__(
+        self,
+        stats: RunStats,
+        max_runs: int,
+        on_new_run=None,
+        on_run_completed=None,
+        stop_guard_checker=None,
+        auto_enter_last_quest: bool = True,
+    ) -> None:
+        super().__init__()
+        self._stats = stats
+        self._max_runs = max_runs
+        self._on_new_run = on_new_run
+        self._on_run_completed = on_run_completed
+        self._stop_guard_checker = stop_guard_checker
+        self._auto_enter_last_quest = auto_enter_last_quest
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         self._stats.completed_runs += 1
         guard_reason = self._stop_guard_checker() if self._stop_guard_checker else ""
         quota_reached = self._max_runs > 0 and self._stats.completed_runs >= self._max_runs
-        will_continue = not guard_reason and not quota_reached
+        will_continue = (
+            not guard_reason and not quota_reached and self._auto_enter_last_quest
+        )
         if self._on_run_completed is not None:
             self._on_run_completed(self._stats.completed_runs, will_continue)
         if not will_continue:
@@ -362,11 +461,8 @@ class _M1RepeatQuotaAction(CustomAction):
 
         if self._on_new_run is not None:
             self._on_new_run()
-
-        box = argv.box
-        cx = int(box[0] + box[2] // 2)
-        cy = int(box[1] + box[3] // 2)
-        ok = context.tasker.controller.post_click(cx, cy).wait().succeeded
+        ok = context.tasker.controller.post_click(*LAST_PLAYED_QUEST_CARD_720P).wait().succeeded
+        context.override_next(argv.node_name, ["OuterLoop_Start"])
         return CustomAction.RunResult(success=bool(ok))
 
 
@@ -384,6 +480,12 @@ def _needs_smart_support(policy: SupportPolicy | None) -> bool:
     return (
         policy.mode is not SupportSelectionMode.FIRST
         or policy.support_class is not SupportClass.NONE
+        or bool(policy.servant_names)
+        or bool(policy.ascension_portraits)
+        or policy.min_class_score > 0
+        or policy.min_servant_level > 0
+        or policy.min_np_level > 0
+        or any(level > 0 for level in policy.min_append_levels)
     )
 
 
@@ -392,6 +494,7 @@ class FgoRunner:
 
     def __init__(self, config: RunnerConfig, controller: Controller | None = None) -> None:
         self.config = config
+        self._controller = controller
         self.stats = RunStats()
         self.battle_session: BattleSession | None = None
         self.support_session: SupportSession | None = None
@@ -430,18 +533,31 @@ class FgoRunner:
         plan_teapot = bool(
             self.config.plan is not None and self.config.plan.extensions.get("teapot", False)
         )
-        if self.config.teapot or plan_teapot:
+        effective_teapot_mode = self.config.teapot_mode
+        if effective_teapot_mode is None and (self.config.teapot or plan_teapot):
+            effective_teapot_mode = ToggleMode.ON
+        if (
+            effective_teapot_mode not in (None, ToggleMode.IGNORE)
+            or self.config.storm_pod_mode is not ToggleMode.IGNORE
+        ):
             self.teapot_hook = TeapotHook.from_outer_dir(
                 _find_image_subdir(self.config.resource_dirs, "outer"),
-                enabled=True,
+                enabled=effective_teapot_mode is ToggleMode.ON,
                 max_teapots=self.config.max_teapots,
+                teapot_mode=effective_teapot_mode or ToggleMode.IGNORE,
+                storm_pod_mode=self.config.storm_pod_mode,
+                max_storm_pods=self.config.max_storm_pods,
             )
             self.hook_bus.register(self.teapot_hook)
 
         if self.config.bond_guard is not None and self.config.bond_guard.enabled:
+            bond_ocr = (
+                AppleVisionOcrEngine() if self.config.bond_guard.stop_on_bond_9 else None
+            )
             self.bond_guard_hook = BondGuardHook.from_outer_dir(
                 _find_image_subdir(self.config.resource_dirs, "outer"),
                 self.config.bond_guard,
+                ocr_engine=bond_ocr,
             )
             self.hook_bus.register(self.bond_guard_hook)
 
@@ -502,13 +618,24 @@ class FgoRunner:
     def _handle_run_completed(self, run_index: int, will_continue: bool) -> None:
         run_turns = self.stats.turns_played - self._run_turns_before
         self._run_turns_before = self.stats.turns_played
+        run_waves = (
+            self.battle_session.state.wave_index + 1 if self.battle_session is not None else 0
+        )
         teapot_used = self.teapot_hook.current_run_armed if self.teapot_hook is not None else False
+        storm_pod_used = (
+            self.teapot_hook.current_run_storm_pod_armed if self.teapot_hook is not None else False
+        )
         self.hook_bus.emit(
             HookEvent(
                 event_type=HookEventType.RUN_COMPLETED,
                 session_id=self._active_session_id,
                 run_index=run_index,
-                payload={"turns": run_turns, "teapot_used": teapot_used},
+                payload={
+                    "turns": run_turns,
+                    "waves": run_waves,
+                    "teapot_used": teapot_used,
+                    "storm_pod_used": storm_pod_used,
+                },
             )
         )
         if will_continue:
@@ -540,6 +667,7 @@ class FgoRunner:
                 battle_image_dir=_find_image_subdir(self.config.resource_dirs, "battle"),
                 action_delay_sec=self.config.battle_action_delay_sec,
                 skill_confirmation=self.config.skill_confirmation,
+                auto_disable_skill_confirm=self.config.auto_disable_skill_confirm,
                 jitter_px=self.config.jitter_px,
                 jitter_sec=self.config.jitter_sec,
                 no_speedup_tap=self.config.no_speedup_tap,
@@ -629,6 +757,24 @@ class FgoRunner:
                 ),
                 on_run_completed=self._handle_run_completed,
                 stop_guard_checker=self._check_stop_guards,
+                teapot_hook=self.teapot_hook,
+                close_repeat_on_stop=self.config.close_repeat_on_stop,
+                require_battle_turn_to_count=True,
+            ),
+        )
+        self.resource.register_custom_action(
+            "FgoM46FirstClearDone",
+            _M46FirstClearDoneAction(
+                self.stats,
+                max_runs=self.config.max_runs,
+                on_new_run=(
+                    self.battle_session.reset_for_new_run
+                    if self.battle_session is not None
+                    else None
+                ),
+                on_run_completed=self._handle_run_completed,
+                stop_guard_checker=self._check_stop_guards,
+                auto_enter_last_quest=self.config.auto_enter_last_quest,
             ),
         )
 
@@ -686,6 +832,8 @@ class FgoRunner:
                     "param": {"custom_action": "FgoM2PickCards"},
                 }
             }
+        if not self.config.auto_enter_last_quest:
+            merged_override["QuestList_ClickLastPlayed"] = {"enabled": False}
         for node_name, patch in self.config.extra_override.items():
             if node_name in merged_override and isinstance(patch, dict):
                 merged_override[node_name] = {**merged_override[node_name], **patch}
@@ -720,12 +868,48 @@ class FgoRunner:
             )
         )
 
+        stop_watchdog = threading.Event()
+        watchdog_thread: threading.Thread | None = None
+        if self.watchdog is not None and self._controller is not None:
+            self.watchdog.reset()
+
+            def _outer_watchdog_loop() -> None:
+                poll_sec = max(0.2, self.config.watchdog_poll_interval_sec)
+                while not stop_watchdog.wait(poll_sec):
+                    try:
+                        frame = self._controller.cached_image
+                    except Exception:
+                        frame = None
+                    if frame is None or not getattr(frame, "size", 0):
+                        continue
+                    check = self.watchdog.check(frame, now=time.monotonic(), label="outer_loop")
+                    if check.is_stuck:
+                        self._handle_watchdog_stuck(check)
+                        self._set_stop_reason(
+                            f"Stuck watchdog triggered ({check.stagnant_seconds:.1f}s stagnant)"
+                        )
+                        try:
+                            self.tasker.post_stop()
+                        except Exception:
+                            logger.warning("Failed to post_stop after watchdog trigger")
+                        return
+
+            watchdog_thread = threading.Thread(
+                target=_outer_watchdog_loop,
+                name="fgo-outer-watchdog",
+                daemon=True,
+            )
+            watchdog_thread.start()
+
         ok = False
         try:
             job = self.tasker.post_task(entry, merged_override or None).wait()
             ok = bool(job.succeeded)
             return ok
         finally:
+            stop_watchdog.set()
+            if watchdog_thread is not None:
+                watchdog_thread.join(timeout=1.0)
             self.hook_bus.emit(
                 HookEvent(
                     event_type=HookEventType.SESSION_END,
