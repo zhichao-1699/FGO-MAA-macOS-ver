@@ -15,7 +15,7 @@
 - **Codex 固定档位**：`-m gpt-6-astra -c model_reasoning_effort=medium`（实测可用，严禁擅自升降档）
 - Git 仓库：独立仓库，远程 `origin` 为 `git@github.com:zhichao-1699/FGO-automation-from-MAA-framework.git`
 - Python 环境：`uv`（`0.13.17`）+ Python 3.12.16 + `maafw==6.0.0`（`.venv` 已建）
-- 运行：`.venv/bin/fgo-maa probe --mode all`（自动发现 FGO 窗口与 `localhost:<port>`）
+- 运行：`.venv/bin/fgo-maa run OuterLoop_Start --max-runs 2 --save-draw`（`probe` / `capture` / `crop` / `run`）
 - 测试与检查：`.venv/bin/pytest` && `.venv/bin/ruff check src tests`
 
 ## 架构硬约束
@@ -32,7 +32,8 @@
 - [x] 安装并冒烟验证本机 `/opt/homebrew/bin/codex`（`0.154.0`，固定档位 `gpt-6-astra` + `medium`）
 - [x] 完成本地 Git 初始化、`.gitignore` 与 GitHub 远程仓库联通
 - [x] **Milestone 0 完成**：`uv` + Python 3.12 + `maafw 6.0.0` 就绪，实机跑通 `HybridPlayCoverController` 截屏（`1280×720`）与后台触控
-- [ ] 待启动 **Milestone 1**：720p 截图采集命令 + 战斗外声明式闭环（选关→吃苹果→选首位助战→平 A→结算→继续出击）
+- [x] **Milestone 1 完成**：`capture`/`crop`/`run` CLI + `assets/` 国服 720p 模板（130/130 离线矩阵全绿）+ 实机 2 把连刷外循环一次通关（`1m43s`, `4 turns`）
+- [ ] 待启动 **Milestone 2**：正式开启 SDD 多 Agent 协同（我写 `specs/` 契约 → Codex `gpt-6-astra medium` 在 `--worktree` 实现 `domain/` 3T 战斗引擎与导入器 → 我读 diff 自测并接管实机联调）
 
 ## 延伸记录（按需查阅）
 - `notes/plan.md`：定稿架构蓝图、三仓库探测细节、M0~M5 路线图与多 Agent 协作 SOP
