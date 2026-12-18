@@ -51,18 +51,22 @@ class SupportLayout720p:
     SCROLLBAR_TOP_H = 72
     SCROLLBAR_BOTTOM_Y = 636
     SCROLLBAR_BOTTOM_H = 76
+    GRAND_INDICATOR_X = 214
+    GRAND_INDICATOR_W = 102
+    GRAND_INDICATOR_DY_START = -16
+    GRAND_INDICATOR_DY_END = 22
     GRAND_CE_X = 214
-    GRAND_CE_W = 165
-    GRAND_NORMAL_DY_START = 35
-    GRAND_NORMAL_DY_END = 88
-    GRAND_REWARD_DY_START = 124
-    GRAND_REWARD_DY_END = 176
-    GRAND_BOND_EFFECT_X = 216
-    GRAND_BOND_EFFECT_W = 36
-    GRAND_BOND_EFFECT_DY_START = 82
-    GRAND_BOND_EFFECT_DY_END = 122
-    GRAND_MLB_X = 345
-    GRAND_MLB_W = 36
+    GRAND_CE_W = 168
+    GRAND_NORMAL_DY_START = 10
+    GRAND_NORMAL_DY_END = 66
+    GRAND_REWARD_DY_START = 112
+    GRAND_REWARD_DY_END = 168
+    GRAND_BOND_EFFECT_X = 215
+    GRAND_BOND_EFFECT_W = 40
+    GRAND_BOND_EFFECT_DY_START = 60
+    GRAND_BOND_EFFECT_DY_END = 100
+    GRAND_MLB_X = 344
+    GRAND_MLB_W = 38
     DEFAULT_FRIEND_LOCK_CROP_LEFT = 8
 
 
@@ -183,9 +187,15 @@ def detect_mlb_star(
     return False, score
 
 
-def _row_ocr_fields(boxes: tuple[OcrBox, ...], anchor_y: int) -> dict:
+def _row_ocr_fields(
+    boxes: tuple[OcrBox, ...],
+    anchor_y: int,
+    *,
+    min_text_x: int = 235,
+) -> dict:
     fields = {}
     names = []
+    np_parts = []
     append = [0] * 5
     append_seen = False
     for box in sorted(boxes, key=lambda b: (b.y, b.x)):
@@ -199,11 +209,20 @@ def _row_ocr_fields(boxes: tuple[OcrBox, ...], anchor_y: int) -> dict:
                 value = int(level[1])
                 if 1 <= value <= 120:
                     fields["servant_level"] = value
-        if 235 <= box.x <= 760:
+        if min_text_x <= box.x <= 810:
             if 95 <= dy <= 145:
                 np_match = re.search(r"(?:等级|级|級|Lv\.?)\s*([1-5])(?:\D|$)", text, re.IGNORECASE)
                 if np_match:
                     fields["np_level"] = int(np_match[1])
+                # Skip short standalone '宝具' / garbled label+card-icon boxes at the left.
+                if not (box.x < 460 and len(text) <= 5 and ("宝具" in text or "具" in text)):
+                    cleaned_np = re.sub(r"^宝具\s*[:：]?\s*", "", text)
+                    cleaned_np = re.sub(
+                        r"\s*(?:等级|级|級|Lv\.?)\s*[1-5].*$", "", cleaned_np, flags=re.IGNORECASE
+                    )
+                    cleaned_np = cleaned_np.strip(" :：*※•·▲△")
+                    if cleaned_np and cleaned_np not in ("宝具", "从者"):
+                        np_parts.append(cleaned_np)
             elif 55 <= dy <= 105:
                 if text in ("从者", "宝具"):
                     continue
@@ -211,9 +230,17 @@ def _row_ocr_fields(boxes: tuple[OcrBox, ...], anchor_y: int) -> dict:
                 if name and name != "宝具":
                     names.append(name)
         if 990 <= box.x <= 1095 and 100 <= dy <= 165:
-            score = re.search(r"\+?(\d+)", text)
-            if score and 0 <= int(score[1]) <= 999:
-                fields["class_score"] = int(score[1])
+            dual = re.search(r"\+?(\d+)\s*/\s*\+?(\d+)", text)
+            if dual:
+                cs_val, gs_val = int(dual[1]), int(dual[2])
+                if 0 <= cs_val <= 999:
+                    fields["class_score"] = cs_val
+                if 0 <= gs_val <= 999:
+                    fields["grand_score"] = gs_val
+            else:
+                score = re.search(r"\+?(\d+)", text)
+                if score and 0 <= int(score[1]) <= 999:
+                    fields["class_score"] = int(score[1])
         if 815 <= box.x <= 1055 and 35 <= dy <= 100:
             app_match = re.fullmatch(r"\s*(?:Lv\.?\s*)?(10|[1-9])\s*", text, re.IGNORECASE)
             if app_match:
@@ -221,6 +248,8 @@ def _row_ocr_fields(boxes: tuple[OcrBox, ...], anchor_y: int) -> dict:
                 append_seen = True
     if names:
         fields["servant_name"] = " ".join(names)
+    if np_parts:
+        fields["np_name"] = " ".join(np_parts)
     if append_seen:
         fields["append_levels"] = tuple(append)
         fields["append_skills_maxed"] = tuple(level == 10 for level in append)
@@ -442,15 +471,20 @@ class SupportScreenScanner:
                     and match_template_score(region(x, w, start, end), template) >= threshold
                 )
 
-            # No fixed indicator ROI is specified; search only this support row.
-            is_grand = detected(
+            # Detect Grand Battle 3-CE row via calibrated '概念礼装' header ROI first,
+            # so Grand rows exclude '牵绊礼装' placeholder text inside the 3-CE column (x<385).
+            is_grand_tpl = detected(
                 self.grand_indicator_template,
                 self.grand_threshold,
-                layout.ROW_X,
-                layout.ROW_WIDTH,
-                layout.ROW_TOP_OFFSET,
-                layout.ROW_TOP_OFFSET + layout.ROW_HEIGHT,
+                layout.GRAND_INDICATOR_X,
+                layout.GRAND_INDICATOR_W,
+                layout.GRAND_INDICATOR_DY_START,
+                layout.GRAND_INDICATOR_DY_END,
             )
+            ocr_fields = _row_ocr_fields(boxes, anchor.y, min_text_x=385 if is_grand_tpl else 235)
+            is_grand = is_grand_tpl or ocr_fields.get("grand_score") is not None
+            if is_grand and not is_grand_tpl:
+                ocr_fields = _row_ocr_fields(boxes, anchor.y, min_text_x=385)
             grand_ces = [None, None]
             grand_mlbs = [False, False]
             bond_effect = GrandBondCeEffect.IGNORE
@@ -521,7 +555,7 @@ class SupportScreenScanner:
                         self.mlb_template,
                         threshold=self.mlb_threshold,
                     )[0],
-                    **_row_ocr_fields(boxes, anchor.y),
+                    **ocr_fields,
                     is_friend=detected(
                         self.friend_template,
                         self.friend_threshold,

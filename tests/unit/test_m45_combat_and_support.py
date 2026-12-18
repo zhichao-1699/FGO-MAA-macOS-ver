@@ -380,18 +380,18 @@ def test_synthetic_grand_scan(effect):
     ]
     for y in (180, 380):
         paste(frame, confirm, 1080, y)
-        paste(frame, normal, 220, y + 40)
-        paste(frame, reward, 220, y + 130)
-        paste(frame, mlb, 350, y + 60)
+        paste(frame, normal, 220, y + 20)
+        paste(frame, reward, 220, y + 125)
+        paste(frame, mlb, 350, y + 44)
         if effect is not GrandBondCeEffect.IGNORE:
             paste(
                 frame,
                 np_effect if effect is GrandBondCeEffect.NP_50 else default_effect,
-                220,
-                y + 90,
+                222,
+                y + 70,
             )
-    paste(frame, indicator, 400, 200)
-    paste(frame, mlb, 350, 330)
+    paste(frame, indicator, 224, 172)
+    paste(frame, mlb, 350, 326)
     scanner = SupportScreenScanner(
         confirm_template=TemplateWithMask(confirm),
         grand_indicator_template=TemplateWithMask(indicator),
@@ -410,7 +410,7 @@ def test_synthetic_grand_scan(effect):
     assert ordinary.grand_bond_ce_effect is GrandBondCeEffect.IGNORE
     assert grand.np_level is None and grand.servant_level is None
     # A missing reward star must not inherit the normal slot's MLB result.
-    frame[330:342, 350:370] = 0
+    frame[326:338, 350:370] = 0
     grand = scanner.scan(frame, ce_templates={"normal": normal, "reward": reward}).rows[0]
     assert grand.grand_normal_mlb and not grand.grand_reward_mlb
 

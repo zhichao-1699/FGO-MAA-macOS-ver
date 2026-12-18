@@ -19,8 +19,8 @@ FIXTURES_DIR = PROJECT_ROOT / "tests" / "fixtures"
 
 # Map each enabled outer-loop node -> fixture scene folder(s) that MUST match it.
 EXPECTED_MATCHES: dict[str, set[str]] = {
-    "Support_SelectFirst": {"support"},
-    "Party_StartQuest": {"party"},
+    "Support_SelectFirst": {"support", "grand_support"},
+    "Party_StartQuest": {"party", "grand_party"},
     "Battle_ClickAttack": {"battle_idle"},
     "Battle_SelectTempCards": {"battle_cards"},
     "Result_Bond": {"result_bond"},

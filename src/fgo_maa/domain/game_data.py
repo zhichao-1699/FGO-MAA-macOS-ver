@@ -20,6 +20,142 @@ class SkillTargetKind(StrEnum):
     SPECIAL = "special"
 
 
+class ServantFormProfile(BaseModel, frozen=True):
+    """Display-name and NP-name profile for a servant's combat form/kit."""
+
+    sn: str
+    form_label: str
+    display_names: tuple[str, ...]
+    np_names: tuple[str, ...] = ()
+    distinct_kit: bool = False
+
+
+# Seeded CN FGO servants whose support-screen display name varies across ascensions
+# or whose combat kit changes by ascension (distinguished by Noble Phantasm name).
+# Extensible from external Atlas Academy / Chaldea databases in future milestones.
+KNOWN_MULTI_FORM_SERVANTS: tuple[ServantFormProfile, ...] = (
+    ServantFormProfile(
+        sn="2300500",
+        form_label="全灵基",
+        display_names=("Archetype: Earth", "爱尔奎特·布伦史塔德"),
+        distinct_kit=False,
+    ),
+    ServantFormProfile(
+        sn="2300900",
+        form_label="全灵基",
+        display_names=("谜之代行者C.I.E.L", "教教我吧！希耶尔老师", "星之希耶尔"),
+        distinct_kit=False,
+    ),
+    ServantFormProfile(
+        sn="4000100",
+        form_label="全灵基",
+        display_names=("U-奥尔加玛丽", "奥尔加玛丽·阿尼姆斯菲亚"),
+        distinct_kit=False,
+    ),
+    ServantFormProfile(
+        sn="2800900",
+        form_label="全灵基",
+        display_names=("Phantasmoon", "Space Phantasmoon"),
+        distinct_kit=False,
+    ),
+    ServantFormProfile(
+        sn="304800",
+        form_label="1-2破(单体蓝)",
+        display_names=("妖精骑士兰斯洛特", "梅柳齐娜"),
+        np_names=("尚未知晓的无垢湖光",),
+        distinct_kit=True,
+    ),
+    ServantFormProfile(
+        sn="304800",
+        form_label="3-4破(光炮红)",
+        display_names=("梅柳齐娜",),
+        np_names=("无人知晓的无垢搏动",),
+        distinct_kit=True,
+    ),
+    ServantFormProfile(
+        sn="205000",
+        form_label="1-2破(单体蓝)",
+        display_names=("托勒密",),
+        np_names=("王之书库",),
+        distinct_kit=True,
+    ),
+    ServantFormProfile(
+        sn="205000",
+        form_label="3破(光炮红)",
+        display_names=("托勒密",),
+        np_names=("月所未知，久远之光",),
+        distinct_kit=True,
+    ),
+)
+
+
+def _alnum_norm(value: str) -> str:
+    return "".join(ch for ch in value.casefold() if ch.isalnum())
+
+
+def expand_servant_display_names(
+    names: Sequence[str],
+    *,
+    np_names: Sequence[str] = (),
+    catalog: GameDataCatalog | None = None,
+    profiles: Sequence[ServantFormProfile] = KNOWN_MULTI_FORM_SERVANTS,
+) -> tuple[str, ...]:
+    """Expand servant queries to all in-game display names sharing the target combat kit.
+
+    - Same-kit ascension renames (e.g. 'Archetype: Earth' <-> '爱尔奎特·布伦史塔德')
+      automatically expand to all display names of that servant.
+    - Distinct-kit servants (e.g. Melusine: 1st '妖精骑士兰斯洛特' + 2nd '梅柳齐娜'
+      share ST Arts NP '尚未知晓的无垢湖光', while 3rd/4th '梅柳齐娜' uses AoE Buster
+      '无人知晓的无垢搏动') expand only the forms matching `np_names` when supplied.
+    - Nicknames/aliases resolvable via `catalog` (e.g. '公主') expand to display names.
+    """
+    norm_nps = tuple(_alnum_norm(n) for n in np_names if _alnum_norm(n))
+    result: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: str) -> None:
+        cleaned = value.strip()
+        key = _alnum_norm(cleaned)
+        if cleaned and key and key not in seen:
+            seen.add(key)
+            result.append(cleaned)
+
+    for raw in names:
+        q = raw.strip()
+        q_norm = _alnum_norm(q)
+        if not q_norm:
+            continue
+
+        matched_profiles: list[ServantFormProfile] = [
+            p for p in profiles if any(q_norm == _alnum_norm(dn) for dn in p.display_names)
+        ]
+        resolved_servant = catalog.find_servant(q) if catalog is not None else None
+        if not matched_profiles and resolved_servant is not None and resolved_servant.sn:
+            matched_profiles = [p for p in profiles if p.sn == resolved_servant.sn]
+
+        if matched_profiles:
+            if any(p.distinct_kit for p in matched_profiles) and norm_nps:
+                np_filtered = [
+                    p
+                    for p in matched_profiles
+                    if any(
+                        nq in _alnum_norm(p_np) or _alnum_norm(p_np) in nq
+                        for nq in norm_nps
+                        for p_np in p.np_names
+                    )
+                ]
+                if np_filtered:
+                    matched_profiles = np_filtered
+            for prof in matched_profiles:
+                for dn in prof.display_names:
+                    _add(dn)
+        else:
+            _add(q)
+            if resolved_servant is not None:
+                _add(resolved_servant.name)
+    return tuple(result)
+
+
 class ServantMetadata(BaseModel, frozen=True):
     name: str
     servant_class: str

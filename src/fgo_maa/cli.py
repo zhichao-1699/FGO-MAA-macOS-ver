@@ -28,10 +28,11 @@ from fgo_maa.controllers import (
     select_fgo_window,
     wait_for_fgo_window,
 )
-from fgo_maa.domain.game_data import GameDataCatalog
+from fgo_maa.domain.game_data import GameDataCatalog, expand_servant_display_names
 from fgo_maa.domain.plan import BattlePlan, PlanParseError
 from fgo_maa.domain.refill_policy import AppleKind, RefillPolicy
 from fgo_maa.domain.support_policy import (
+    GrandBondCeEffect,
     MlbFilterMode,
     SupportClass,
     SupportFallbackMode,
@@ -392,12 +393,18 @@ def _build_support_policy_override(
     plan: BattlePlan | None,
 ) -> SupportPolicy | None:
     support_name = getattr(args, "support_name", []) or []
+    support_np_name = getattr(args, "support_np_name", []) or []
+    exact_support_name = bool(getattr(args, "exact_support_name", False))
     support_ascension = getattr(args, "support_ascension", []) or []
     support_mlb_mode = getattr(args, "support_mlb_mode", None)
     support_min_level = getattr(args, "support_min_level", None)
     support_min_np = getattr(args, "support_min_np", None)
     support_min_class_score = getattr(args, "support_min_class_score", None)
+    support_min_grand_score = getattr(args, "support_min_grand_score", None)
     support_min_append = getattr(args, "support_min_append", None)
+    support_grand = bool(getattr(args, "support_grand", False))
+    support_grand_bond_ce = getattr(args, "support_grand_bond_ce", None)
+    support_require_both_grand_ce = bool(getattr(args, "support_require_both_grand_ce", False))
     support_fallback = getattr(args, "support_fallback", None)
     support_swipes = getattr(args, "support_swipes", None)
     support_max_updates = getattr(args, "support_max_updates", None)
@@ -408,6 +415,7 @@ def _build_support_policy_override(
             args.support_class is not None,
             bool(args.support_servant),
             bool(support_name),
+            bool(support_np_name),
             bool(support_ascension),
             bool(args.support_ce),
             args.support_mlb,
@@ -416,7 +424,11 @@ def _build_support_policy_override(
             support_min_level is not None,
             support_min_np is not None,
             support_min_class_score is not None,
+            support_min_grand_score is not None,
             support_min_append is not None,
+            support_grand,
+            support_grand_bond_ce is not None,
+            support_require_both_grand_ce,
             support_fallback is not None,
             support_swipes is not None,
             support_max_updates is not None,
@@ -430,6 +442,7 @@ def _build_support_policy_override(
         [
             bool(args.support_servant),
             bool(support_name),
+            bool(support_np_name),
             bool(support_ascension),
             bool(args.support_ce),
             args.support_mlb,
@@ -438,7 +451,11 @@ def _build_support_policy_override(
             support_min_level is not None,
             support_min_np is not None,
             support_min_class_score is not None,
+            support_min_grand_score is not None,
             support_min_append is not None,
+            support_grand,
+            support_grand_bond_ce is not None,
+            support_require_both_grand_ce,
         ]
     )
     if args.support_mode is not None:
@@ -450,7 +467,18 @@ def _build_support_policy_override(
     if args.support_servant:
         updates["servants"] = tuple(args.support_servant)
     if support_name:
-        updates["servant_names"] = tuple(support_name)
+        if exact_support_name:
+            updates["servant_names"] = tuple(support_name)
+        else:
+            project_root = Path(getattr(args, "project_root", "."))
+            catalog = _try_load_default_catalog(project_root)
+            updates["servant_names"] = expand_servant_display_names(
+                support_name,
+                np_names=support_np_name,
+                catalog=catalog,
+            )
+    if support_np_name:
+        updates["np_names"] = tuple(support_np_name)
     if support_ascension:
         updates["ascension_portraits"] = tuple(support_ascension)
     if args.support_ce:
@@ -470,6 +498,14 @@ def _build_support_policy_override(
         updates["min_np_level"] = int(support_min_np)
     if support_min_class_score is not None:
         updates["min_class_score"] = int(support_min_class_score)
+    if support_min_grand_score is not None:
+        updates["min_grand_score"] = int(support_min_grand_score)
+    if support_grand or support_grand_bond_ce is not None or support_require_both_grand_ce:
+        updates["grand_servant"] = True
+    if support_grand_bond_ce is not None:
+        updates["grand_bond_ce_effect"] = GrandBondCeEffect(support_grand_bond_ce)
+    if support_require_both_grand_ce:
+        updates["require_both_normal_and_reward_ce"] = True
     if support_min_append is not None:
         vals = tuple(int(tok.strip()) for tok in support_min_append.split(",") if tok.strip())
         if len(vals) != 5:
@@ -968,7 +1004,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--support-name",
         action="append",
         default=[],
-        help="Preferred support servant name matched via OCR (repeatable, e.g. 'Archetype: Earth')",
+        help=(
+            "Preferred support servant name matched via OCR (repeatable; auto-expands "
+            "same-kit ascension renames unless --exact-support-name is set)"
+        ),
+    )
+    run.add_argument(
+        "--support-np-name",
+        action="append",
+        default=[],
+        help=(
+            "Preferred support Noble Phantasm name matched via OCR (repeatable; combines "
+            "with --support-name to distinguish multi-kit forms like Melusine/Ptolemy)"
+        ),
+    )
+    run.add_argument(
+        "--exact-support-name",
+        action="store_true",
+        help="Disable auto-expansion of multi-ascension display names for --support-name",
     )
     run.add_argument(
         "--support-ascension",
@@ -1006,6 +1059,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--support-min-class-score",
         type=int,
         help="Minimum Class Score / Star Chart value (e.g. 62)",
+    )
+    run.add_argument(
+        "--support-min-grand-score",
+        type=int,
+        help="Minimum Grand Star Chart score in Grand Battle (e.g. 16 for '+62/+16')",
+    )
+    run.add_argument(
+        "--support-grand",
+        action="store_true",
+        help="Require Grand Battle 3-CE support row",
+    )
+    run.add_argument(
+        "--support-grand-bond-ce",
+        choices=[e.value for e in GrandBondCeEffect],
+        help="Grand Battle Bond CE effect filter: ignore / default / np_50",
+    )
+    run.add_argument(
+        "--support-require-both-grand-ce",
+        action="store_true",
+        help="In Grand Battle, require both Normal CE and Reward CE slots to match",
     )
     run.add_argument(
         "--support-min-append",

@@ -145,9 +145,11 @@ class SupportSession:
 def _policy_needs_ocr(policy: SupportPolicy) -> bool:
     return bool(
         policy.servant_names
-        or policy.min_servant_level > 0
-        or policy.min_np_level > 0
+        or policy.np_names
+        or policy.min_servant_level > 1
+        or policy.min_np_level > 1
         or policy.min_class_score > 0
+        or policy.min_grand_score > 0
         or any(level > 0 for level in policy.min_append_levels)
     )
 
@@ -232,8 +234,16 @@ class FgoM3SupportSelectAction(CustomAction):
             decision = self._session.state_machine.decide(snapshot, now=now)
             row_brief = [
                 f"{r.servant_name or r.matched_servant or '?'}"
-                f"(lv={r.servant_level},np={r.np_level},cs={r.class_score},"
-                f"mlb={r.is_mlb},fr={r.is_friend})"
+                + (f"[{r.np_name[:10]}]" if r.np_name else "")
+                + f"(lv={r.servant_level},np={r.np_level},cs={r.class_score}"
+                + (f"/+{r.grand_score}" if r.grand_score is not None else "")
+                + (
+                    f",grand={r.grand_bond_ce_effect.value}"
+                    f",nmlb={r.grand_normal_mlb},rmlb={r.grand_reward_mlb}"
+                    if r.is_grand
+                    else f",mlb={r.is_mlb}"
+                )
+                + f",fr={r.is_friend})"
                 for r in snapshot.rows
             ]
             print(

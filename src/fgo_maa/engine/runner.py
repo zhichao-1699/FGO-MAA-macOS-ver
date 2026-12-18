@@ -481,10 +481,13 @@ def _needs_smart_support(policy: SupportPolicy | None) -> bool:
         policy.mode is not SupportSelectionMode.FIRST
         or policy.support_class is not SupportClass.NONE
         or bool(policy.servant_names)
+        or bool(policy.np_names)
         or bool(policy.ascension_portraits)
         or policy.min_class_score > 0
-        or policy.min_servant_level > 0
-        or policy.min_np_level > 0
+        or policy.min_grand_score > 0
+        or policy.min_servant_level > 1
+        or policy.min_np_level > 1
+        or policy.grand_servant
         or any(level > 0 for level in policy.min_append_levels)
     )
 

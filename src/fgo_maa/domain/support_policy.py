@@ -70,8 +70,10 @@ class SupportPolicy(BaseModel):
     mlb_only: bool = False
     mlb_mode: MlbFilterMode = MlbFilterMode.ANY
     servant_names: tuple[str, ...] = ()
+    np_names: tuple[str, ...] = ()
     ascension_portraits: tuple[str, ...] = ()
     min_class_score: int = Field(default=0, ge=0, le=999)
+    min_grand_score: int = Field(default=0, ge=0, le=999)
     min_append_levels: tuple[int, int, int, int, int] = (0,) * 5
 
     friends_only: bool = False
@@ -108,7 +110,9 @@ class SupportRowCandidate(BaseModel):
     matched_servant: str | None = None
     servant_score: float = 0.0
     servant_name: str = ""
+    np_name: str = ""
     class_score: int | None = Field(default=None, ge=0, le=999)
+    grand_score: int | None = Field(default=None, ge=0, le=999)
     append_levels: tuple[int, int, int, int, int] | None = None
 
     matched_ce: str | None = None
@@ -145,6 +149,24 @@ class SupportDecision(BaseModel):
     reason: str = ""
 
 
+def _matches_np_query(query: str, actual: str) -> bool:
+    nq = "".join(c for c in query.casefold() if c.isalnum())
+    na = "".join(c for c in actual.casefold() if c.isalnum())
+    if not nq or not na:
+        return False
+    if nq in na:
+        return True
+    # Tolerate 1-char OCR confusion on longer NP names (e.g. '月所未知' vs '月所末知'),
+    # while keeping distinct NPs (e.g. Melusine ST vs AoE at 5/9=0.56) strictly rejected.
+    if len(nq) >= 4 and len(na) >= len(nq):
+        best = max(
+            sum(a == b for a, b in zip(nq, na[i : i + len(nq)], strict=True))
+            for i in range(len(na) - len(nq) + 1)
+        )
+        return (best / len(nq)) >= 0.80
+    return False
+
+
 def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> bool:
     """Return True if a scanned support row satisfies every requirement in `policy`."""
 
@@ -156,10 +178,18 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
         for query in policy.servant_names
     ):
         return False
+    if policy.np_names and not any(
+        _matches_np_query(query, row.np_name) for query in policy.np_names
+    ):
+        return False
     if policy.ascension_portraits and row.matched_servant not in policy.ascension_portraits:
         return False
     if policy.min_class_score and (
         row.class_score is None or row.class_score < policy.min_class_score
+    ):
+        return False
+    if policy.min_grand_score and (
+        row.grand_score is None or row.grand_score < policy.min_grand_score
     ):
         return False
     if any(
@@ -211,11 +241,7 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
         or (policy.require_both_normal_and_reward_ce and not row.is_grand)
     ):
         return False
-    if row.is_grand and (
-        row.grand_normal_ce is not None
-        or row.grand_reward_ce is not None
-        or policy.require_both_normal_and_reward_ce
-    ):
+    if row.is_grand:
         if policy.craft_essences:
             normal_ok = row.grand_normal_ce in policy.craft_essences and (
                 not policy.mlb_only or row.grand_normal_mlb
@@ -230,6 +256,8 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
                 or reward_ok
                 or (row.matched_ce in policy.craft_essences and (not policy.mlb_only or row.is_mlb))
             )
+        if policy.require_both_normal_and_reward_ce:
+            return not policy.mlb_only or (row.grand_normal_mlb and row.grand_reward_mlb)
         return not policy.mlb_only or row.grand_normal_mlb or row.grand_reward_mlb or row.is_mlb
     return not (
         (policy.craft_essences and row.matched_ce not in policy.craft_essences)
@@ -276,7 +304,12 @@ class SupportSelectionStateMachine:
             and bool(snapshot.rows)
             and not any(row.is_friend for row in snapshot.rows)
         )
-        if not snapshot.no_supports_found and not no_more_friends:
+        no_more_grand = (
+            (self.policy.grand_servant or self.policy.min_grand_score > 0)
+            and bool(snapshot.rows)
+            and not any(row.is_grand for row in snapshot.rows)
+        )
+        if not snapshot.no_supports_found and not no_more_friends and not no_more_grand:
             matching_rows = [
                 row for row in snapshot.rows if matches_support_policy(row, self.policy)
             ]
