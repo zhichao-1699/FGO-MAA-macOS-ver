@@ -4,11 +4,13 @@ version = "0.1.0"
 description = "FGO automation tool for Apple Silicon Mac (PlayCover) built on MaaFramework"
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.115.0",
     "maafw>=5.0.0",
     "numpy>=2.0.0",
     "opencv-python-headless>=4.10.0",
     "pydantic>=2.10.0",
     "pyyaml>=6.0.2",
+    "uvicorn[standard]>=0.32.0",
 ]
 
 [project.scripts]
@@ -16,6 +18,7 @@ fgo-maa = "fgo_maa.cli:main"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28.0",
     "pytest>=8.3.0",
     "ruff>=0.9.0",
 ]
