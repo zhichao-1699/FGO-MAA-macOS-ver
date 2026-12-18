@@ -31,6 +31,7 @@ local_config.yaml
 
 # Web frontend dependencies & local runtime user data
 web/node_modules/
+web/*.tsbuildinfo
 src/fgo_maa/web/static/
 data/
 

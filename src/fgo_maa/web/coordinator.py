@@ -25,6 +25,7 @@ from fgo_maa.hooks import (
     StuckWatchdogConfig,
 )
 from fgo_maa.importers.chaldea_importer import (
+    decode_chaldea_share_url,
     import_chaldea_config,
     import_chaldea_share_url,
     is_chaldea_format,
@@ -32,11 +33,75 @@ from fgo_maa.importers.chaldea_importer import (
 )
 from fgo_maa.importers.fga_importer import import_fga_config, parse_fga_command
 from fgo_maa.importers.yaml_loader import load_plan_yaml
-from fgo_maa.web.schemas import PresetConfig, RunStateSnapshot, WebEventMessage
+from fgo_maa.web.roster_store import RosterStore
+from fgo_maa.web.schemas import (
+    PresetConfig,
+    RunStateSnapshot,
+    TeamSlotConfig,
+    WebEventMessage,
+)
 
 
 class RunAlreadyActiveError(RuntimeError):
     """A run already owns the controller."""
+
+
+def extract_chaldea_team_metadata(
+    source_type: str, content: str, *, catalog: GameDataCatalog | None = None
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Best-effort extraction of Chaldea Laplace team servants & mystic code."""
+    text = content.strip()
+    raw: dict[str, Any] | None = None
+    try:
+        if source_type == "chaldea_url" or (source_type == "auto" and is_chaldea_share_url(text)):
+            raw = decode_chaldea_share_url(text)
+        elif source_type == "json" or (source_type == "auto" and text.startswith("{")):
+            loaded = json.loads(text)
+            if isinstance(loaded, dict) and is_chaldea_format(loaded):
+                raw = loaded
+    except Exception:
+        return [], None
+    if not isinstance(raw, dict):
+        return [], None
+    team = raw.get("team")
+    if not isinstance(team, dict):
+        return [], None
+
+    members = team.get("onFieldSvts") or team.get("svts") or []
+    servants: list[dict[str, Any]] = []
+    if isinstance(members, list):
+        for idx, member in enumerate(members[:6], start=1):
+            if not isinstance(member, dict):
+                continue
+            sn = str(member.get("svtId") or member.get("sn") or member.get("id") or "")
+            meta = catalog.get_by_sn(sn) if (catalog is not None and sn) else None
+            servants.append(
+                {
+                    "slot": idx,
+                    "sn": meta.sn if meta else sn,
+                    "name": meta.name if meta else str(member.get("name") or sn),
+                    "servant_class": meta.servant_class if meta else "",
+                    "rarity": meta.rarity if meta else 5,
+                    "np_color": meta.np_color.value if (meta and meta.np_color) else None,
+                    "is_support": bool(
+                        member.get("isSupport") or member.get("support") or member.get("isFriend")
+                    ),
+                }
+            )
+    mc_raw = team.get("mysticCode") or raw.get("mysticCode")
+    master_equip: dict[str, Any] | None = None
+    if mc_raw is not None:
+        if isinstance(mc_raw, dict):
+            mc_id = str(mc_raw.get("mcId") or mc_raw.get("id") or mc_raw.get("name") or "")
+        else:
+            mc_id = str(mc_raw)
+        if mc_id:
+            mc_meta = catalog.find_master_equip(mc_id) if catalog is not None else None
+            master_equip = {
+                "sn": str(mc_meta.sn) if mc_meta else mc_id,
+                "name": mc_meta.name if mc_meta else mc_id,
+            }
+    return servants, master_equip
 
 
 def resolve_plan_from_source(
@@ -149,6 +214,7 @@ class RunCoordinator:
         telemetry_db: Path,
         log_dir: Path,
         catalog: GameDataCatalog | None = None,
+        roster_store: RosterStore | None = None,
         runner_factory: Callable[[RunnerConfig], Any] | None = None,
         max_events: int = 300,
     ) -> None:
@@ -156,6 +222,7 @@ class RunCoordinator:
         self._telemetry_db = telemetry_db
         self._log_dir = log_dir
         self._catalog = catalog
+        self._roster_store = roster_store
         self._factory = runner_factory or _live_runner
         self._lock = threading.RLock()
         self._state = RunStateSnapshot()
@@ -164,6 +231,7 @@ class RunCoordinator:
         self._seq = 0
         self._runner: Any = None
         self._thread: threading.Thread | None = None
+        self._active_team_slots: tuple[TeamSlotConfig, ...] = ()
         self._soft_stop = False
         self._closed = False
 
@@ -199,6 +267,35 @@ class RunCoordinator:
         if tasker is not None:
             tasker.post_stop()
 
+    def _sync_bond_events_to_roster(self, payload: dict[str, Any]) -> None:
+        if self._roster_store is None or not self._active_team_slots:
+            return
+        owned_slots = [slot for slot in self._active_team_slots if not slot.is_support]
+        for key in ("bond_up_slots", "bond_9_slots", "max_bond_slots"):
+            raw_slots = payload.get(key)
+            if not isinstance(raw_slots, (list, tuple)):
+                continue
+            for slot_idx in raw_slots:
+                if not isinstance(slot_idx, int) or not 1 <= slot_idx <= len(owned_slots):
+                    continue
+                sn = owned_slots[slot_idx - 1].sn
+                if not sn:
+                    continue
+                if key == "bond_up_slots":
+                    self._roster_store.increment_servant_bond(sn, delta=1, catalog=self._catalog)
+                elif key == "bond_9_slots":
+                    cur = self._roster_store.get_servant(sn, catalog=self._catalog)
+                    if cur and cur.bond_level < 9:
+                        self._roster_store.upsert_servant(
+                            cur.model_copy(update={"owned": True, "bond_level": 9})
+                        )
+                elif key == "max_bond_slots":
+                    cur = self._roster_store.get_servant(sn, catalog=self._catalog)
+                    if cur and cur.bond_level < 10:
+                        self._roster_store.upsert_servant(
+                            cur.model_copy(update={"owned": True, "bond_level": 10})
+                        )
+
     def _on_event(self, event: HookEvent) -> None:
         with self._lock:
             if event.event_type == HookEventType.TURN_COMPLETED:
@@ -207,6 +304,11 @@ class RunCoordinator:
                 self._state.completed_runs += 1
             elif event.event_type == HookEventType.SESSION_END:
                 self._state.stop_reason = event.payload.get("stop_reason", self._state.stop_reason)
+            if any(
+                key in event.payload
+                for key in ("bond_up_slots", "bond_9_slots", "max_bond_slots")
+            ):
+                self._sync_bond_events_to_roster(event.payload)
             kind, level = "hook", "info"
             if event.event_type == HookEventType.ERROR_OCCURRED:
                 kind, level = "error", "error"
@@ -234,6 +336,7 @@ class RunCoordinator:
                 extra_hooks=(_EventHook(self),),
             )
             self._soft_stop = False
+            self._active_team_slots = tuple(preset.team_slots)
             self._state = RunStateSnapshot(
                 state="running",
                 run_id=uuid4().hex,

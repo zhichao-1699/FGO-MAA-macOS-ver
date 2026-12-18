@@ -1,7 +1,13 @@
 import type {
   AnomalyFileInfo,
+  BondCeCatalogItem,
+  BondOptimizerRequest,
+  BondTeamRecommendation,
+  MasterEquipCatalogItem,
+  OwnedServantRecord,
   PlanImportResponse,
   PresetConfig,
+  RosterResponse,
   RunStateSnapshot,
   ServantCatalogItem,
   SessionRecord,
@@ -50,6 +56,7 @@ export const api = {
     requestJson<ServantCatalogItem[]>(
       `/api/catalog/servants?q=${encodeURIComponent(q)}&limit=${limit}`
     ),
+  listMasterEquips: () => requestJson<MasterEquipCatalogItem[]>('/api/catalog/master-equips'),
   expandNames: (servant_names: string[], np_names: string[] = [], exact = false) =>
     requestJson<{ expanded: string[] }>('/api/support/expand-names', {
       method: 'POST',
@@ -65,7 +72,38 @@ export const api = {
     requestJson<{ deleted: boolean }>(`/api/presets/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  listSessions: (limit = 15) => requestJson<SessionRecord[]>(`/api/stats/sessions?limit=${limit}`),
+  getRoster: () => requestJson<RosterResponse>('/api/roster'),
+  saveRosterServant: (record: OwnedServantRecord) =>
+    requestJson<OwnedServantRecord>(`/api/roster/servants/${encodeURIComponent(record.sn)}`, {
+      method: 'PUT',
+      body: JSON.stringify(record),
+    }),
+  importChaldeaRoster: (data: unknown) =>
+    requestJson<{ imported: number; owned_count: number }>('/api/roster/import-chaldea', {
+      method: 'POST',
+      body: JSON.stringify({ data }),
+    }),
+  bondUpServant: (sn: string, delta = 1) =>
+    requestJson<OwnedServantRecord>(
+      `/api/roster/bond-up/${encodeURIComponent(sn)}?delta=${delta}`,
+      { method: 'POST' }
+    ),
+  listBondCes: () => requestJson<BondCeCatalogItem[]>('/api/roster/bond-ces'),
+  saveBondCes: (items: { ce_id: string; owned: boolean; mlb: boolean; count: number }[]) =>
+    requestJson<BondCeCatalogItem[]>('/api/roster/bond-ces', {
+      method: 'PUT',
+      body: JSON.stringify(items),
+    }),
+  syncAtlasCatalog: () =>
+    requestJson<{ synced_count: number; source: string }>('/api/catalog/sync-atlas', {
+      method: 'POST',
+    }),
+  optimizeBond: (req: BondOptimizerRequest) =>
+    requestJson<{ recommendations: BondTeamRecommendation[] }>('/api/optimizer/bond', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+  listSessions: (limit = 20) => requestJson<SessionRecord[]>(`/api/stats/sessions?limit=${limit}`),
   listTasks: () => requestJson<TaskPluginInfo[]>('/api/tasks'),
   listAnomalies: () => requestJson<AnomalyFileInfo[]>('/api/anomalies'),
 };

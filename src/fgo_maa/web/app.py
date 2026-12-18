@@ -13,10 +13,17 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from fgo_maa.controllers import discover_playcover_windows, select_fgo_window
+from fgo_maa.domain.bond_optimizer import BondOptimizerRequest, optimize_bond_teams
 from fgo_maa.domain.game_data import (
     KNOWN_MULTI_FORM_SERVANTS,
     GameDataCatalog,
     expand_servant_display_names,
+)
+from fgo_maa.domain.roster import (
+    DEFAULT_BOND_CE_CATALOG,
+    OwnedBondCe,
+    OwnedServantRecord,
+    parse_chaldea_roster_json,
 )
 from fgo_maa.engine.runner import RunnerConfig
 from fgo_maa.engine.telemetry import TelemetryStore
@@ -24,11 +31,16 @@ from fgo_maa.tasks.plugins import create_default_task_registry
 from fgo_maa.web.coordinator import (
     RunAlreadyActiveError,
     RunCoordinator,
+    extract_chaldea_team_metadata,
     resolve_plan_from_source,
 )
 from fgo_maa.web.presets import PresetStore
+from fgo_maa.web.roster_store import RosterStore, sync_atlas_cn_metadata
 from fgo_maa.web.schemas import (
+    BondCeCatalogItem,
+    ChaldeaRosterImportRequest,
     ExpandNamesRequest,
+    MasterEquipCatalogItem,
     PlanImportRequest,
     PlanImportResponse,
     PresetConfig,
@@ -94,30 +106,35 @@ def create_app(
     *,
     telemetry_db: Path | None = None,
     presets_path: Path | None = None,
+    roster_db: Path | str | None = None,
     log_dir: Path | None = None,
     static_dir: Path | None = None,
     runner_factory: Callable[[RunnerConfig], Any] | None = None,
     probe_fn: Callable[[], dict[str, Any]] | None = None,
+    atlas_fetcher: Callable[[str], Any] | None = None,
 ) -> FastAPI:
     project_root = (project_root or Path(".")).resolve()
     telemetry_db = telemetry_db or project_root / "debug/telemetry.db"
     presets_path = presets_path or project_root / "data/presets.json"
+    roster_db = roster_db if roster_db is not None else project_root / "data/roster.db"
     log_dir = log_dir or project_root / "debug/maa_logs"
     static_dir = (
         static_dir if static_dir is not None else Path(__file__).resolve().parent / "static"
     )
     catalog_path = project_root / "refs/BBC/BBchannel/servant_info_CH.json"
-    catalog = (
-        GameDataCatalog.from_bbchannel_files(catalog_path)
-        if catalog_path.is_file()
-        else GameDataCatalog()
+    master_path = project_root / "refs/BBC/BBchannel/master_info.json"
+    catalog = GameDataCatalog.from_bbchannel_files(
+        catalog_path if catalog_path.is_file() else None,
+        master_path if master_path.is_file() else None,
     )
     presets = PresetStore(presets_path)
+    roster_store = RosterStore(roster_db)
     coordinator = RunCoordinator(
         project_root=project_root,
         telemetry_db=telemetry_db,
         log_dir=log_dir,
         catalog=catalog,
+        roster_store=roster_store,
         runner_factory=runner_factory,
     )
 
@@ -125,11 +142,13 @@ def create_app(
     async def lifespan(app: FastAPI):
         yield
         await asyncio.to_thread(coordinator.shutdown)
+        roster_store.close()
 
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(_LocalOnly)
     app.state.coordinator = coordinator
     app.state.presets = presets
+    app.state.roster = roster_store
     app.state.catalog = catalog
 
     def summary() -> dict[str, Any]:
@@ -183,6 +202,9 @@ def create_app(
             detected, plan = resolve_plan_from_source(req.source_type, req.content, catalog=catalog)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        team_servants, master_equip = extract_chaldea_team_metadata(
+            req.source_type, req.content, catalog=catalog
+        )
         turns = [turn for wave in plan.waves for turn in wave.turns]
         return PlanImportResponse(
             detected_format=detected,
@@ -193,7 +215,21 @@ def create_app(
                 "turn_count": len(turns),
                 "action_count": sum(len(turn.actions) for turn in turns),
             },
+            team_servants=team_servants,
+            master_equip=master_equip,
         )
+
+    @app.get("/api/catalog/master-equips")
+    def master_equips():
+        return [
+            MasterEquipCatalogItem(
+                sn=str(item.sn),
+                name=item.name,
+                skill_names=list(item.skill_names),
+                skill_target_kinds=[k.value for k in item.skill_target_kinds],
+            )
+            for item in catalog.master_equips
+        ]
 
     @app.get("/api/catalog/servants")
     def servants(q: str = "", limit: int = Query(default=30, ge=0)):
@@ -244,6 +280,97 @@ def create_app(
         if not presets.delete(preset_id):
             raise HTTPException(404, "Preset not found")
         return {"deleted": True}
+
+    @app.get("/api/roster")
+    def get_roster():
+        items = roster_store.list_servants(catalog=catalog)
+        return {
+            "servants": [s.model_dump(mode="json") for s in items],
+            "stats": {
+                "total": len(items),
+                "owned": sum(1 for s in items if s.owned),
+                "grand": sum(1 for s in items if s.owned and s.is_grand),
+                "atlas_synced": roster_store.atlas_meta_count(),
+            },
+        }
+
+    @app.put("/api/roster/servants/{sn}")
+    def update_roster_servant(sn: str, record: OwnedServantRecord):
+        if record.sn != sn:
+            record = record.model_copy(update={"sn": sn})
+        saved = roster_store.upsert_servant(record)
+        return saved.model_dump(mode="json")
+
+    @app.post("/api/roster/import-chaldea")
+    def import_chaldea_roster(req: ChaldeaRosterImportRequest):
+        try:
+            parsed = parse_chaldea_roster_json(req.data, catalog=catalog)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        count = roster_store.bulk_upsert_servants(parsed)
+        return {
+            "imported": count,
+            "owned_count": sum(1 for item in parsed if item.owned),
+        }
+
+    @app.post("/api/roster/bond-up/{sn}")
+    def bond_up_servant(sn: str, delta: int = Query(default=1, ge=1, le=15)):
+        updated = roster_store.increment_servant_bond(sn, delta=delta, catalog=catalog)
+        if updated is None:
+            raise HTTPException(404, "Servant not found")
+        return updated.model_dump(mode="json")
+
+    @app.get("/api/roster/bond-ces")
+    def get_bond_ces():
+        owned_map = {item.ce_id: item for item in roster_store.list_bond_ces()}
+        result = []
+        for ce in DEFAULT_BOND_CE_CATALOG:
+            st = owned_map.get(ce.id)
+            result.append(
+                BondCeCatalogItem(
+                    id=ce.id,
+                    name=ce.name,
+                    cost=ce.cost,
+                    bonus_percent=ce.bonus_percent,
+                    bonus_flat=ce.bonus_flat,
+                    non_mlb_percent=ce.non_mlb_percent,
+                    non_mlb_flat=ce.non_mlb_flat,
+                    required_traits=list(ce.required_traits),
+                    required_classes=list(ce.required_classes),
+                    self_only=ce.self_only,
+                    note=ce.note,
+                    owned=st.owned if st else False,
+                    mlb=st.mlb if st else True,
+                    count=st.count if st else 1,
+                )
+            )
+        return result
+
+    @app.put("/api/roster/bond-ces")
+    def update_bond_ces(items: list[OwnedBondCe]):
+        roster_store.save_bond_ces(items)
+        return get_bond_ces()
+
+    @app.post("/api/catalog/sync-atlas")
+    def sync_atlas():
+        try:
+            return sync_atlas_cn_metadata(
+                roster_store,
+                cache_path=project_root / "data/atlas_cn_servants.json",
+                fetcher=atlas_fetcher,
+            )
+        except Exception as exc:
+            raise HTTPException(502, f"Atlas CN sync failed: {exc}") from exc
+
+    @app.post("/api/optimizer/bond")
+    def optimize_bond(req: BondOptimizerRequest):
+        servants_list = roster_store.list_servants(catalog=catalog)
+        owned_ces = roster_store.list_bond_ces()
+        try:
+            recs = optimize_bond_teams(servants_list, owned_ces, req)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"recommendations": [rec.model_dump(mode="json") for rec in recs]}
 
     app.get("/api/stats/summary")(summary)
 

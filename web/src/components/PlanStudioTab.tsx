@@ -1,11 +1,19 @@
-import { CheckCircle2, FileCode2, Link2, Sparkles, Swords, Wand2 } from 'lucide-react';
+import { ArrowRight, CheckCircle2, FileCode2, Link2, Sparkles, Swords, Users, Wand2 } from 'lucide-react';
 import { useState } from 'react';
 import { api } from '../api';
-import type { BattleAction, BattlePlan, PlanImportResponse, PresetConfig } from '../types';
+import type {
+  BattleAction,
+  BattlePlan,
+  ImportedTeamServant,
+  PlanImportResponse,
+  PresetConfig,
+  TeamSlotConfig,
+} from '../types';
 
 interface Props {
   preset: PresetConfig;
   onChange: (next: PresetConfig) => void;
+  onApplyAndGoHome: (next: PresetConfig) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -59,7 +67,28 @@ function formatAction(action: BattleAction): { label: string; tone: string } {
   };
 }
 
-export function PlanStudioTab({ preset, onChange, onNotify }: Props) {
+function mergeImportedTeam(
+  currentSlots: TeamSlotConfig[],
+  imported?: ImportedTeamServant[]
+): TeamSlotConfig[] {
+  if (!imported || imported.length === 0) return currentSlots;
+  const hasSupport = imported.some((m) => m.is_support);
+  return currentSlots.map((slot, idx) => {
+    const found = imported[idx];
+    if (!found) return slot;
+    return {
+      ...slot,
+      sn: found.sn || slot.sn,
+      name: found.name || slot.name,
+      servant_class: found.servant_class || slot.servant_class,
+      rarity: found.rarity ?? slot.rarity,
+      np_color: found.np_color ?? slot.np_color,
+      is_support: hasSupport ? found.is_support : slot.is_support,
+    };
+  });
+}
+
+export function PlanStudioTab({ preset, onChange, onApplyAndGoHome, onNotify }: Props) {
   const [sourceType, setSourceType] = useState<'auto' | 'chaldea_url' | 'fga_cmd' | 'yaml' | 'json'>(
     'auto'
   );
@@ -67,7 +96,7 @@ export function PlanStudioTab({ preset, onChange, onNotify }: Props) {
   const [importing, setImporting] = useState(false);
   const [lastImport, setLastImport] = useState<PlanImportResponse | null>(null);
 
-  const handleImport = async () => {
+  const runImport = async (jumpHome: boolean) => {
     if (!rawInput.trim()) return;
     setImporting(true);
     try {
@@ -79,14 +108,30 @@ export function PlanStudioTab({ preset, onChange, onNotify }: Props) {
         res.detected_format === 'json'
           ? res.detected_format
           : 'fga_cmd';
-      onChange({
+      const nextSlots = mergeImportedTeam(preset.team_slots, res.team_servants);
+      const supportMember = nextSlots.find((s) => s.is_support && s.name);
+      const nextPreset: PresetConfig = {
         ...preset,
         plan_source_type: detected,
         plan_source: rawInput.trim(),
         plan: res.plan,
-      });
+        team_slots: nextSlots,
+        master_equip_name: res.master_equip?.name || preset.master_equip_name,
+        support: supportMember
+          ? { ...preset.support, servant_names: [supportMember.name] }
+          : preset.support,
+      };
+      if (jumpHome) {
+        onApplyAndGoHome(nextPreset);
+      } else {
+        onChange(nextPreset);
+      }
+      const teamHint =
+        res.team_servants && res.team_servants.length > 0
+          ? `，并同步 ${res.team_servants.length} 名编队从者`
+          : '';
       onNotify(
-        `解析成功：${res.summary.name}（${res.summary.wave_count} 波 / ${res.summary.action_count} 动作）`
+        `解析完成：${res.summary.name}（${res.summary.wave_count} 波 / ${res.summary.action_count} 动作${teamHint}）已输出至编队执行页`
       );
     } catch (err) {
       onNotify(`剧本解析失败：${err instanceof Error ? err.message : String(err)}`, true);
@@ -105,10 +150,10 @@ export function PlanStudioTab({ preset, onChange, onNotify }: Props) {
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold">
               <Wand2 className="h-4 w-4 text-sky-400" />
-              剧本导入与解析（支持 Chaldea Laplace 分享链接 / FGA / YAML）
+              剧本工坊（Chaldea Laplace 分享链接 / FGA / YAML 自动转换）
             </h2>
             <p className="mt-1 text-xs text-[var(--text-secondary)]">
-              自动联动本地从者目录过滤非单体技能多余目标，无需手工拆解编码串
+              转换完成后自动将标准化波次剧本与 Chaldea 编队从者直接输出到「编队与执行」首页，并可在首页继续可视化微调
             </p>
           </div>
           <div className="flex items-center gap-2 text-xs">
@@ -171,26 +216,68 @@ export function PlanStudioTab({ preset, onChange, onNotify }: Props) {
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs text-[var(--text-muted)]">
             <Link2 className="h-3.5 w-3.5 text-sky-400" />
-            提示：直接从 Chaldea App 点「分享」复制链接粘贴即可自动解包 Gzip + Laplace 动作序列
+            提示：Chaldea 链接会自动解包 Gzip + 识别编队从者 + 过滤非单体技能多余目标
           </div>
-          <button
-            type="button"
-            disabled={importing}
-            onClick={handleImport}
-            className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            {importing ? '解析中...' : '解析并应用到当前预设'}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={importing}
+              onClick={() => runImport(false)}
+              className="panel-subtle inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-medium hover:border-sky-400/50 disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+              仅解析并同步
+            </button>
+            <button
+              type="button"
+              disabled={importing}
+              onClick={() => runImport(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+            >
+              {importing ? '转换中...' : '转换并输出到编队执行页'}
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       </div>
+
+      {/* Detected Chaldea Team Preview */}
+      {lastImport?.team_servants && lastImport.team_servants.length > 0 && (
+        <div className="panel-card rounded-xl p-4">
+          <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+            <Users className="h-4 w-4" />
+            已从 Chaldea 链接提取并同步至执行页的编队成员
+            {lastImport.master_equip?.name && (
+              <span className="ml-2 rounded bg-violet-500/20 px-2 py-0.5 text-[11px] text-violet-200">
+                御主礼装：{lastImport.master_equip.name}
+              </span>
+            )}
+          </div>
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            {lastImport.team_servants.map((svt) => (
+              <span
+                key={svt.slot}
+                className="panel-subtle rounded-lg px-3 py-1.5 text-xs"
+              >
+                <span className="mr-1.5 text-[10px] text-sky-400">#{svt.slot}</span>
+                <span className="font-semibold">{svt.name || svt.sn}</span>
+                {svt.is_support && (
+                  <span className="ml-1.5 rounded bg-emerald-500/20 px-1 text-[10px] text-emerald-300">
+                    助战
+                  </span>
+                )}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Visual Wave Timeline */}
       <div className="panel-card rounded-xl p-5">
         <div className="flex items-center justify-between">
           <h3 className="flex items-center gap-2 text-sm font-semibold">
             <Swords className="h-4 w-4 text-amber-400" />
-            战斗波次可视化时间线
+            战斗波次转换预览
           </h3>
           {activePlan && (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs text-emerald-300">
@@ -202,7 +289,7 @@ export function PlanStudioTab({ preset, onChange, onNotify }: Props) {
 
         {!activePlan ? (
           <div className="mt-4 rounded-xl border border-dashed border-[var(--border-hairline)] p-8 text-center text-xs text-[var(--text-muted)]">
-            点击上方「解析并应用到当前预设」即可在此预览完整 3T 波次动作流
+            点击上方「转换并输出到编队执行页」即可自动解析并同步至执行页
           </div>
         ) : (
           <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
@@ -224,7 +311,9 @@ export function PlanStudioTab({ preset, onChange, onNotify }: Props) {
                       </div>
                       <div className="flex flex-wrap gap-1.5">
                         {turn.actions.length === 0 ? (
-                          <span className="text-[11px] text-[var(--text-muted)]">无预设动作（按出卡优先级普攻）</span>
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            无预设动作（按出卡优先级普攻）
+                          </span>
                         ) : (
                           turn.actions.map((act, aIdx) => {
                             const fmt = formatAction(act);

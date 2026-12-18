@@ -11,13 +11,34 @@ from fgo_maa.domain.support_policy import SupportPolicy
 from fgo_maa.hooks.teapot import ToggleMode
 
 
+class TeamSlotConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    slot: int = Field(ge=1, le=6)
+    sn: str = ""
+    name: str = ""
+    servant_class: str = ""
+    rarity: int = Field(default=5, ge=0, le=5)
+    np_color: str | None = None
+    is_support: bool = False
+    is_grand: bool = False
+    ce_name: str = ""
+    bond_ce_name: str = ""
+    reward_ce_name: str = ""
+    ce_cost: int = Field(default=0, ge=0, le=20)
+
+
 class PresetConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     id: str = Field(default_factory=lambda: uuid4().hex[:10])
     name: str = Field(min_length=1, max_length=120)
     description: str = ""
-    plan_source_type: Literal["chaldea_url", "fga_cmd", "yaml", "json"] = "fga_cmd"
+    battle_mode: Literal["normal", "grand_single", "grand_pillar"] = "normal"
+    grand_class: str = ""
+    master_equip_name: str = "决战用迦勒底制服"
+    team_slots: list[TeamSlotConfig] = Field(default_factory=list)
+    plan_source_type: Literal["chaldea_url", "fga_cmd", "yaml", "json", "visual"] = "fga_cmd"
     plan_source: str = ""
     plan: BattlePlan | None = None
     support: SupportPolicy = Field(default_factory=SupportPolicy)
@@ -65,6 +86,37 @@ class PlanImportResponse(BaseModel):
     detected_format: str
     plan: dict[str, Any]
     summary: dict[str, Any]
+    team_servants: list[dict[str, Any]] = Field(default_factory=list)
+    master_equip: dict[str, Any] | None = None
+
+
+class MasterEquipCatalogItem(BaseModel):
+    sn: str
+    name: str
+    skill_names: list[str] = Field(default_factory=list)
+    skill_target_kinds: list[str] = Field(default_factory=list)
+
+
+class ChaldeaRosterImportRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    data: Any
+
+
+class BondCeCatalogItem(BaseModel):
+    id: str
+    name: str
+    cost: int
+    bonus_percent: float = 0.0
+    bonus_flat: int = 0
+    non_mlb_percent: float = 0.0
+    non_mlb_flat: int = 0
+    required_traits: list[str] = Field(default_factory=list)
+    required_classes: list[str] = Field(default_factory=list)
+    self_only: bool = False
+    note: str = ""
+    owned: bool = False
+    mlb: bool = True
+    count: int = 1
 
 
 class ExpandNamesRequest(BaseModel):

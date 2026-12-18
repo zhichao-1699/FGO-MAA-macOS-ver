@@ -1,30 +1,32 @@
 import {
+  Bug,
   Calculator,
   Database,
-  LayoutDashboard,
   Moon,
   Plus,
   Save,
-  Shield,
   Sun,
   Swords,
   Trash2,
   Users,
+  Wand2,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { api, connectEventsWs } from './api';
-import { DashboardTab } from './components/DashboardTab';
-import { GuardsTasksTab } from './components/GuardsTasksTab';
+import { BondOptimizerTab } from './components/BondOptimizerTab';
+import { DebugLogTab } from './components/DebugLogTab';
+import { FormationExecTab } from './components/FormationExecTab';
 import { PlanStudioTab } from './components/PlanStudioTab';
-import { BondOptimizerPreviewTab, RosterPreviewTab } from './components/PreviewTabs';
+import { RosterTab } from './components/RosterTab';
 import { SupportBuilderTab } from './components/SupportBuilderTab';
 import {
   createDefaultPreset,
+  normalizePreset,
   type AnomalyFileInfo,
   type DeviceStatus,
-  type GlobalStats,
+  type MasterEquipCatalogItem,
   type PresetConfig,
   type RunStateSnapshot,
   type SessionRecord,
@@ -32,15 +34,15 @@ import {
   type WebEventMessage,
 } from './types';
 
-type TabKey = 'dashboard' | 'plan' | 'support' | 'guards' | 'roster' | 'optimizer';
+type TabKey = 'formation' | 'plan' | 'support' | 'roster' | 'optimizer' | 'debug';
 
-const NAV_ITEMS: { key: TabKey; label: string; icon: typeof LayoutDashboard; badge?: string }[] = [
-  { key: 'dashboard', label: '总览与监控', icon: LayoutDashboard },
-  { key: 'plan', label: '剧本工坊', icon: Swords },
+const NAV_ITEMS: { key: TabKey; label: string; icon: typeof Swords }[] = [
+  { key: 'formation', label: '编队与执行', icon: Swords },
+  { key: 'plan', label: '剧本工坊', icon: Wand2 },
   { key: 'support', label: '智能助战', icon: Users },
-  { key: 'guards', label: '护肝与工具', icon: Shield },
-  { key: 'roster', label: '从者仓库', icon: Database, badge: 'M5.3' },
-  { key: 'optimizer', label: '羁绊配队', icon: Calculator, badge: 'M5.3' },
+  { key: 'roster', label: '从者仓库', icon: Database },
+  { key: 'optimizer', label: '羁绊配队', icon: Calculator },
+  { key: 'debug', label: '调试与记录', icon: Bug },
 ];
 
 const EMPTY_RUN: RunStateSnapshot = {
@@ -57,15 +59,6 @@ const EMPTY_RUN: RunStateSnapshot = {
   last_anomaly: null,
 };
 
-const EMPTY_TELEMETRY: GlobalStats = {
-  total_sessions: 0,
-  total_completed_runs: 0,
-  avg_run_duration_sec: 0,
-  total_turns: 0,
-  total_teapots_used: 0,
-  drop_totals: {},
-};
-
 const EMPTY_DEVICE: DeviceStatus = {
   connected: false,
   window_title: '',
@@ -74,13 +67,13 @@ const EMPTY_DEVICE: DeviceStatus = {
 };
 
 export default function App() {
-  const [tab, setTab] = useState<TabKey>('dashboard');
+  const [tab, setTab] = useState<TabKey>('formation');
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [presets, setPresets] = useState<PresetConfig[]>([]);
   const [activePreset, setActivePreset] = useState<PresetConfig>(createDefaultPreset);
+  const [masterEquips, setMasterEquips] = useState<MasterEquipCatalogItem[]>([]);
   const [run, setRun] = useState<RunStateSnapshot>(EMPTY_RUN);
   const [device, setDevice] = useState<DeviceStatus>(EMPTY_DEVICE);
-  const [telemetry, setTelemetry] = useState<GlobalStats>(EMPTY_TELEMETRY);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
   const [tasks, setTasks] = useState<TaskPluginInfo[]>([]);
   const [anomalies, setAnomalies] = useState<AnomalyFileInfo[]>([]);
@@ -92,7 +85,7 @@ export default function App() {
     setToast({ text, isError });
     window.setTimeout(() => {
       setToast((cur) => (cur?.text === text ? null : cur));
-    }, 3500);
+    }, 3600);
   }, []);
 
   useEffect(() => {
@@ -101,24 +94,24 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [status, presetList, sessionList, taskList, anomalyList] = await Promise.all([
+      const [status, presetList, sessionList, taskList, anomalyList, equips] = await Promise.all([
         api.getStatus(),
         api.listPresets(),
-        api.listSessions(15),
+        api.listSessions(20),
         api.listTasks(),
         api.listAnomalies(),
+        api.listMasterEquips(),
       ]);
       setRun(status.run);
       setDevice(status.device);
-      setTelemetry(status.telemetry);
-      setPresets(presetList);
+      const normalizedPresets = presetList.map(normalizePreset);
+      setPresets(normalizedPresets);
       setSessions(sessionList);
       setTasks(taskList);
       setAnomalies(anomalyList);
-      if (presetList.length > 0) {
-        setActivePreset((prev) =>
-          prev.updated_at ? prev : presetList[0]
-        );
+      setMasterEquips(equips);
+      if (normalizedPresets.length > 0) {
+        setActivePreset((prev) => (prev.updated_at ? prev : normalizedPresets[0]));
       }
     } catch (err) {
       notify(`加载后端状态失败：${err instanceof Error ? err.message : String(err)}`, true);
@@ -152,9 +145,9 @@ export default function App() {
 
   const handleSavePreset = async () => {
     try {
-      const saved = await api.savePreset(activePreset);
+      const saved = normalizePreset(await api.savePreset(activePreset));
       setActivePreset(saved);
-      const list = await api.listPresets();
+      const list = (await api.listPresets()).map(normalizePreset);
       setPresets(list);
       notify(`已保存预设「${saved.name}」`);
     } catch (err) {
@@ -165,9 +158,10 @@ export default function App() {
   const handleNewPreset = () => {
     const fresh = createDefaultPreset();
     fresh.id = `preset-${Date.now().toString(36)}`;
-    fresh.name = `新预设 ${presets.length + 1}`;
+    fresh.name = `新编队预设 ${presets.length + 1}`;
     setActivePreset(fresh);
-    notify('已创建空白预设草稿，编辑后点击「保存预设」持久化');
+    setTab('formation');
+    notify('已创建新编队草稿，编辑后点击「保存预设」持久化');
   };
 
   const handleDeletePreset = async () => {
@@ -177,7 +171,7 @@ export default function App() {
     }
     try {
       await api.deletePreset(activePreset.id);
-      const list = await api.listPresets();
+      const list = (await api.listPresets()).map(normalizePreset);
       setPresets(list);
       setActivePreset(list[0] ?? createDefaultPreset());
       notify('预设已删除');
@@ -206,12 +200,16 @@ export default function App() {
     }
   };
 
+  const handleApplyAndGoHome = (next: PresetConfig) => {
+    setActivePreset(normalizePreset(next));
+    setTab('formation');
+  };
+
   return (
     <div className="chaldea-bg flex h-full w-full overflow-hidden">
       {/* Sidebar */}
-      <aside className="panel-card flex w-60 shrink-0 flex-col justify-between border-r p-4">
+      <aside className="panel-card flex w-56 shrink-0 flex-col justify-between border-r p-4">
         <div>
-          {/* Brand */}
           <div className="flex items-center justify-between px-1 pb-4">
             <div>
               <div className="text-[10px] font-bold tracking-[0.22em] text-sky-400 uppercase">
@@ -229,8 +227,7 @@ export default function App() {
             </button>
           </div>
 
-          {/* Nav Links */}
-          <nav className="mt-2 space-y-1">
+          <nav className="mt-1 space-y-1">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = tab === item.key;
@@ -249,9 +246,9 @@ export default function App() {
                     <Icon className="h-4 w-4" />
                     {item.label}
                   </span>
-                  {item.badge && (
-                    <span className="rounded bg-amber-400/15 px-1.5 py-0.5 text-[10px] text-amber-300">
-                      {item.badge}
+                  {item.key === 'debug' && anomalies.length > 0 && (
+                    <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] text-rose-300">
+                      {anomalies.length}
                     </span>
                   )}
                 </button>
@@ -260,10 +257,10 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Bottom PlayCover Device Card */}
+        {/* Bottom PlayCover Status Card */}
         <div className="panel-subtle rounded-xl p-3 text-xs">
           <div className="flex items-center justify-between">
-            <span className="font-semibold">PlayCover 连接</span>
+            <span className="font-semibold">PlayCover</span>
             {device.connected ? (
               <span className="inline-flex items-center gap-1 text-emerald-400">
                 <Wifi className="h-3.5 w-3.5" />
@@ -276,28 +273,28 @@ export default function App() {
               </span>
             )}
           </div>
-          <div className="mt-1.5 truncate text-[11px] text-[var(--text-secondary)]">
+          <div className="mt-1 truncate text-[11px] text-[var(--text-secondary)]">
             {device.connected
               ? device.window_title || device.playtools_address
-              : device.error || '未检测到运行中的国服 FGO 窗口（或屏幕已锁定）'}
+              : device.error || '未检测到运行中的国服 FGO 窗口'}
           </div>
-          <div className="mt-2 text-[10px] text-[var(--text-muted)]">仅限本机 127.0.0.1 访问</div>
+          <div className="mt-1.5 text-[10px] text-[var(--text-muted)]">仅限本机 127.0.0.1</div>
         </div>
       </aside>
 
-      {/* Main Content Area */}
+      {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Top Bar: Active Preset Selector */}
-        <header className="panel-card flex flex-wrap items-center justify-between gap-3 border-b px-6 py-3">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="text-xs font-medium text-[var(--text-muted)]">当前预设</span>
+        <header className="panel-card flex flex-wrap items-center justify-between gap-3 border-b px-5 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-[var(--text-muted)]">编队预设</span>
             <select
               value={presets.some((p) => p.id === activePreset.id) ? activePreset.id : '__draft__'}
               onChange={(e) => {
                 const picked = presets.find((p) => p.id === e.target.value);
                 if (picked) setActivePreset(picked);
               }}
-              className="chaldea-input min-w-44 text-xs font-medium"
+              className="chaldea-input min-w-44 py-1 text-xs font-medium"
             >
               {!presets.some((p) => p.id === activePreset.id) && (
                 <option value="__draft__">{activePreset.name}（未保存）</option>
@@ -311,7 +308,7 @@ export default function App() {
             <input
               value={activePreset.name}
               onChange={(e) => setActivePreset({ ...activePreset, name: e.target.value })}
-              className="chaldea-input w-44 text-xs"
+              className="chaldea-input w-48 py-1 text-xs"
               placeholder="预设名称"
             />
           </div>
@@ -344,35 +341,53 @@ export default function App() {
           </div>
         </header>
 
-        {/* Scrollable Workspace */}
-        <main className="flex-1 overflow-y-auto p-6">
+        <main className="flex-1 overflow-y-auto p-5">
           <div className="mx-auto max-w-7xl">
-            {tab === 'dashboard' && (
-              <DashboardTab
-                run={run}
-                telemetry={telemetry}
-                sessions={sessions}
-                events={events}
-                anomalies={anomalies}
+            {tab === 'formation' && (
+              <FormationExecTab
                 preset={activePreset}
-                wsOnline={wsOnline}
+                run={run}
+                events={events}
+                masterEquips={masterEquips}
+                onChange={setActivePreset}
                 onStart={handleStartRun}
                 onStop={handleStopRun}
-                onRefresh={refreshAll}
-                onClearEvents={() => setEvents([])}
+                onJumpTab={setTab}
+                onNotify={notify}
               />
             )}
             {tab === 'plan' && (
-              <PlanStudioTab preset={activePreset} onChange={setActivePreset} onNotify={notify} />
+              <PlanStudioTab
+                preset={activePreset}
+                onChange={setActivePreset}
+                onApplyAndGoHome={handleApplyAndGoHome}
+                onNotify={notify}
+              />
             )}
             {tab === 'support' && (
               <SupportBuilderTab preset={activePreset} onChange={setActivePreset} />
             )}
-            {tab === 'guards' && (
-              <GuardsTasksTab preset={activePreset} tasks={tasks} onChange={setActivePreset} />
+            {tab === 'roster' && <RosterTab onNotify={notify} />}
+            {tab === 'optimizer' && (
+              <BondOptimizerTab
+                preset={activePreset}
+                onApplyTeamToHome={handleApplyAndGoHome}
+                onNotify={notify}
+              />
             )}
-            {tab === 'roster' && <RosterPreviewTab />}
-            {tab === 'optimizer' && <BondOptimizerPreviewTab />}
+            {tab === 'debug' && (
+              <DebugLogTab
+                run={run}
+                device={device}
+                sessions={sessions}
+                tasks={tasks}
+                events={events}
+                anomalies={anomalies}
+                wsOnline={wsOnline}
+                onRefresh={refreshAll}
+                onClearEvents={() => setEvents([])}
+              />
+            )}
           </div>
         </main>
       </div>

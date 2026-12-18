@@ -222,11 +222,13 @@ def optimize_bond_teams(
         raise ValueError("at most five locked servants are allowed")
     records = {s.sn: s for s in servants}
 
+    allowed_classes_lower = {c.casefold() for c in request.allowed_classes}
+
     def eligible(s: OwnedServantRecord) -> bool:
         return (
             (s.owned or not request.only_owned)
             and s.sn not in request.excluded_servant_sns
-            and (not request.allowed_classes or s.servant_class in request.allowed_classes)
+            and (not allowed_classes_lower or s.servant_class.casefold() in allowed_classes_lower)
         )
 
     if any(sn not in records or not eligible(records[sn]) for sn in required):

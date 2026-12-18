@@ -68,14 +68,20 @@ class RosterStore:
             for sn, payload in self._db.execute("SELECT sn, payload FROM owned_servants"):
                 records.setdefault(sn, {}).update(json.loads(payload))
             for data in records.values():
-                data["cost"] = default_servant_cost(data.get("rarity", 5), data["sn"])
+                data.setdefault("cost", default_servant_cost(data.get("rarity", 5), data["sn"]))
+            by_name = {
+                data["name"]: sn for sn, data in records.items() if data.get("name")
+            }
             for sn, name, cost, traits, avatar in self._db.execute(
                 "SELECT sn, name, cost, traits_json, avatar_url FROM atlas_meta"
             ):
-                data = records.setdefault(sn, dict(sn=sn, name=name or sn))
+                target_sn = sn if sn in records else by_name.get(name, sn)
+                if catalog and catalog.servants and target_sn not in records:
+                    continue
+                data = records.setdefault(target_sn, dict(sn=target_sn, name=name or target_sn))
                 data.update(cost=cost, traits=json.loads(traits), avatar_url=avatar)
                 if not data.get("name"):
-                    data["name"] = name or sn
+                    data["name"] = name or target_sn
             return sorted(
                 (OwnedServantRecord.model_validate(data) for data in records.values()),
                 key=lambda s: (-s.rarity, s.sn),
@@ -188,6 +194,9 @@ def parse_atlas_nice_servants(raw_list: Sequence[Mapping[str, Any]]) -> dict[str
     result = {}
     for item in raw_list:
         if item.get("id") is None:
+            continue
+        svt_type = item.get("type")
+        if isinstance(svt_type, str) and svt_type not in {"normal", "heroine"}:
             continue
         sn = str(item["id"])
         faces = item.get("extraAssets", {}).get("faces", {}).get("ascension", {})

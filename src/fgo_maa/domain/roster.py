@@ -125,9 +125,10 @@ class BondCeDefinition(BaseModel, frozen=True):
         return self.bonus_flat if mlb else self.non_mlb_flat
 
     def applies_to(self, servant: OwnedServantRecord, *, is_bearer: bool) -> bool:
+        allowed_cls = {c.casefold() for c in self.required_classes}
         return (
             (not self.self_only or is_bearer)
-            and (not self.required_classes or servant.servant_class in self.required_classes)
+            and (not allowed_cls or servant.servant_class.casefold() in allowed_cls)
             and (not self.required_traits or any(t in servant.traits for t in self.required_traits))
         )
 
