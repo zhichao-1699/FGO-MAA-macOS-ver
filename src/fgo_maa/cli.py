@@ -50,6 +50,7 @@ from fgo_maa.engine import (
 )
 from fgo_maa.engine.runner import capture_frame
 from fgo_maa.hooks import (
+    AnomalyGuardConfig,
     BondGuardConfig,
     DropStopConfig,
     DropStopTarget,
@@ -726,6 +727,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
             drop_stop=drop_stop,
             drop_templates=drop_templates,
             watchdog=watchdog_cfg,
+            anomaly_guard=(
+                None
+                if getattr(args, "no_anomaly_guard", False)
+                else AnomalyGuardConfig(
+                    enabled=True,
+                    screenshot_dir=Path(args.log_dir) / "anomalies",
+                )
+            ),
             skill_confirmation=args.skill_confirm,
             auto_disable_skill_confirm=args.auto_disable_skill_confirm,
             jitter_px=args.jitter_px,
@@ -1229,6 +1238,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Stop when target drop template reaches count, e.g. 'ce=assets/drop_ce.png:1'",
+    )
+    run.add_argument(
+        "--no-anomaly-guard",
+        action="store_true",
+        help=(
+            "Disable global anomaly protection (day-reset, login FP popup, "
+            "maintenance, network error, blank/crash, controller disconnect)"
+        ),
     )
     run.add_argument(
         "--stuck-timeout",

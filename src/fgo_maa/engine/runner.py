@@ -39,6 +39,9 @@ from fgo_maa.domain.refill_policy import RefillPolicy
 from fgo_maa.domain.support_policy import SupportClass, SupportPolicy, SupportSelectionMode
 from fgo_maa.engine.telemetry import TelemetryStore
 from fgo_maa.hooks import (
+    AnomalyDetection,
+    AnomalyGuard,
+    AnomalyGuardConfig,
     BondGuardConfig,
     BondGuardHook,
     DropStopConfig,
@@ -54,7 +57,7 @@ from fgo_maa.hooks import (
     TelemetryHook,
     ToggleMode,
 )
-from fgo_maa.vision.ocr import AppleVisionOcrEngine
+from fgo_maa.vision.ocr import AppleVisionOcrEngine, OcrEngine
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +100,8 @@ class RunnerConfig:
     drop_templates: dict[str, Path] = field(default_factory=dict)
     watchdog: StuckWatchdogConfig | None = None
     watchdog_poll_interval_sec: float = 2.0
+    anomaly_guard: AnomalyGuardConfig | None = None
+    anomaly_ocr_engine: OcrEngine | None = None
     skill_confirmation: bool = False
     auto_disable_skill_confirm: bool = False
     battle_action_delay_sec: float = 0.35
@@ -512,6 +517,7 @@ class FgoRunner:
         self.bond_guard_hook: BondGuardHook | None = None
         self.drop_stop_hook: DropStopHook | None = None
         self.watchdog: StuckWatchdog | None = None
+        self.anomaly_guard: AnomalyGuard | None = None
         self._active_session_id = ""
         self._current_run_index = 1
         self._run_turns_before = 0
@@ -580,6 +586,14 @@ class FgoRunner:
         if self.config.watchdog is not None and self.config.watchdog.enabled:
             self.watchdog = StuckWatchdog(self.config.watchdog)
 
+        if self.config.anomaly_guard is not None and self.config.anomaly_guard.enabled:
+            anom_ocr = (
+                self.config.anomaly_ocr_engine
+                if self.config.anomaly_ocr_engine is not None
+                else AppleVisionOcrEngine()
+            )
+            self.anomaly_guard = AnomalyGuard(self.config.anomaly_guard, ocr_engine=anom_ocr)
+
         for hook in self.config.extra_hooks:
             self.hook_bus.register(hook, replace=True)
 
@@ -606,6 +620,28 @@ class FgoRunner:
                         f"Screen stagnant for {check.stagnant_seconds:.1f}s "
                         f"(saved={check.saved_path})"
                     )
+                },
+            )
+        )
+
+    def _handle_anomaly_detected(self, det: AnomalyDetection) -> None:
+        logger.warning(
+            "Anomaly guard triggered (%s, cue=%r), evidence=%s",
+            det.kind.value if det.kind else "unknown",
+            det.matched_cue,
+            det.screenshot_path,
+        )
+        print(f"  [AnomalyGuard] {det.reason}", flush=True)
+        self.hook_bus.emit(
+            HookEvent(
+                event_type=HookEventType.ERROR_OCCURRED,
+                session_id=self._active_session_id,
+                run_index=self._current_run_index,
+                payload={
+                    "anomaly_kind": det.kind.value if det.kind else "unknown",
+                    "matched_cue": det.matched_cue,
+                    "screenshot_path": det.screenshot_path,
+                    "message": det.reason,
                 },
             )
         )
@@ -876,29 +912,91 @@ class FgoRunner:
 
         stop_watchdog = threading.Event()
         watchdog_thread: threading.Thread | None = None
-        if self.watchdog is not None and self._controller is not None:
-            self.watchdog.reset()
+        if (self.watchdog is not None or self.anomaly_guard is not None) and (
+            self._controller is not None
+        ):
+            if self.watchdog is not None:
+                self.watchdog.reset()
+            if self.anomaly_guard is not None:
+                self.anomaly_guard.reset()
 
             def _outer_watchdog_loop() -> None:
                 poll_sec = max(0.2, self.config.watchdog_poll_interval_sec)
                 while not stop_watchdog.wait(poll_sec):
+                    now = time.monotonic()
+                    connected = getattr(self._controller, "connected", True)
+                    if connected is False and self.anomaly_guard is not None:
+                        det = self.anomaly_guard.record_controller_failure(
+                            "controller disconnected"
+                        )
+                        if det.triggered:
+                            self._handle_anomaly_detected(det)
+                            self._set_stop_reason(det.reason)
+                            try:
+                                self.tasker.post_stop()
+                            except Exception:
+                                logger.warning("Failed to post_stop after disconnect anomaly")
+                            return
+                        continue
+
                     try:
                         frame = self._controller.cached_image
-                    except Exception:
+                    except Exception as exc:
                         frame = None
-                    if frame is None or not getattr(frame, "size", 0):
+                        if self.anomaly_guard is not None:
+                            det = self.anomaly_guard.record_controller_failure(str(exc))
+                            if det.triggered:
+                                self._handle_anomaly_detected(det)
+                                self._set_stop_reason(det.reason)
+                                try:
+                                    self.tasker.post_stop()
+                                except Exception:
+                                    logger.warning("Failed to post_stop after screencap anomaly")
+                                return
                         continue
-                    check = self.watchdog.check(frame, now=time.monotonic(), label="outer_loop")
-                    if check.is_stuck:
-                        self._handle_watchdog_stuck(check)
-                        self._set_stop_reason(
-                            f"Stuck watchdog triggered ({check.stagnant_seconds:.1f}s stagnant)"
+
+                    if frame is None or not getattr(frame, "size", 0):
+                        if self.anomaly_guard is not None:
+                            det = self.anomaly_guard.record_controller_failure("empty frame")
+                            if det.triggered:
+                                self._handle_anomaly_detected(det)
+                                self._set_stop_reason(det.reason)
+                                try:
+                                    self.tasker.post_stop()
+                                except Exception:
+                                    logger.warning("Failed to post_stop after empty frame anomaly")
+                                return
+                        continue
+
+                    stagnant_sec = 0.0
+                    if self.watchdog is not None:
+                        check = self.watchdog.check(frame, now=now, label="outer_loop")
+                        stagnant_sec = check.stagnant_seconds
+                        if check.is_stuck:
+                            self._handle_watchdog_stuck(check)
+                            self._set_stop_reason(
+                                f"Stuck watchdog triggered ({check.stagnant_seconds:.1f}s stagnant)"
+                            )
+                            try:
+                                self.tasker.post_stop()
+                            except Exception:
+                                logger.warning("Failed to post_stop after watchdog trigger")
+                            return
+
+                    if self.anomaly_guard is not None:
+                        det = self.anomaly_guard.check_frame(
+                            frame,
+                            now=now,
+                            force_ocr=stagnant_sec >= 4.0,
                         )
-                        try:
-                            self.tasker.post_stop()
-                        except Exception:
-                            logger.warning("Failed to post_stop after watchdog trigger")
-                        return
+                        if det.triggered:
+                            self._handle_anomaly_detected(det)
+                            self._set_stop_reason(det.reason)
+                            try:
+                                self.tasker.post_stop()
+                            except Exception:
+                                logger.warning("Failed to post_stop after anomaly trigger")
+                            return
 
             watchdog_thread = threading.Thread(
                 target=_outer_watchdog_loop,

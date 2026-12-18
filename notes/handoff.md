@@ -4,7 +4,7 @@
 
 ## 1. 当前基线快照
 - **Git 状态**：`main` 分支干净，无残留 `git worktree`（已完成 M0 ~ M4.6 全链路开发、实机回归与提交；未 `git push`，按需由用户指示推送）。
-- **全量验证状态**：`.venv/bin/pytest` **627 passed (0 failed, 0 skipped)**，`.venv/bin/ruff check src tests` **All checks passed!**；架构边界干净（`domain/` 零 `maa/cv2/numpy`，`vision/` 零 `maa`）。
+- **全量验证状态**：`.venv/bin/pytest` **637 passed (0 failed, 0 skipped)**，`.venv/bin/ruff check src tests` **All checks passed!**；架构边界干净（`domain/` 零 `maa/cv2/numpy`，`vision/` 零 `maa`）。
 - **已完成里程碑总览**：
   - **M0 ~ M1**：`uv` + Python 3.12 + `maafw==6.0.0` 就绪；PlayCover `4.0.0.maa` + macOS 27.3 锁定默认 **`hybrid`** 通道（ScreenCaptureKit 裁 28pt 标题栏输出 `1280×720` + MaaTools v4 6 字节 `TUCH` 后台触控）；国服 720p 基础外循环与 `capture`/`crop`/`run` CLI 通关。
   - **M2 ~ M3**：`BattlePlan` IR + YAML/FGA 导入器 + 选卡引擎（从者优先/色链/Mighty/EX/洗牌/动态从者追踪减员偏移）+ 无 OCR 切面检测 + 智能助战状态机与 720p 行扫描器。
@@ -22,7 +22,8 @@
     - 裁入 3 张国服 720p 冠位模板（`grand_indicator.png`、圆形掩码 `grand_bond_np.png`、前景掩码 `grand_bond_default.png`），精确重标 3 礼装槽位坐标，区分普通本冠位蓝框（`is_grand=False`）与冠位战 3 礼装行（`is_grand=True`）；
     - 新增双星盘 `+62/+16`（`class_score` + `grand_score` / `--support-min-grand-score`）、宝具名提取与组合筛选（`--support-np-name`，含单字 OCR 滑窗容错）、同模组异名灵基自动展开（`expand_servant_display_names` / `--exact-support-name`，含妖兰/托勒密多模组按宝具名精确分流）、以及滑出冠位区提前刷新（`no_more_grand`）；
     - 实机核验冠位编队页 `Party_StartQuest`（`1.000`）与底部风暴罐/茶壶双开关弹窗完全兼容，并完成「冠位助战筛选 → 进入冠位编队页停机（未进战）」实机验证；
-    - 完成 `REQ-11` 主被动技能识别与「技能显示切换」`(847, 130)` 联动：在冠位战与「术之修炼场 初级」双场景实采核验，实现标题黄/青标零 OCR 模式识别、单槽暗锁判 `0` + `skill_ten.png` 极速判 `10` + 内缩黑边白字过滤单次批量 OCR 读 `1..9`（含 `6,10,6,6,10` 实测全对）、主被动双筛懒切换按行合并与 `--support-min-skill`。
+    - 完成 `REQ-11` 主被动技能识别与「技能显示切换」`(847, 130)` 联动：在冠位战与「术之修炼场 初级」双场景实采核验，实现标题黄/青标零 OCR 模式识别、单槽暗锁判 `0` + `skill_ten.png` 极速判 `10` + 内缩黑边白字过滤单次批量 OCR 读 `1..9`（含 `6,10,6,6,10` 实测全对）、主被动双筛懒切换按行合并与 `--support-min-skill`；
+    - 完成 `REQ-13` 全局异常保护机制（`hooks/anomaly.py` + `FgoRunner` 外循环协同，CLI 默认开启）：覆盖日替刷新、登录助战友情点汇总、登录奖励、异常退标题、维护/持续断网、连续黑屏闪退与 PlayTools 断连/锁屏截屏失败，触发即留证并 `post_stop()`；全部 29 张国服 720p 实图 OCR 审计 **0 误报**。
 
 ## 2. 本机实机环境与关键备忘
 1. **当前 PlayCover FGO 实机状态**（2026-12-18 04:02 测试收尾后）：
@@ -49,11 +50,9 @@
 4. 交回必验：检查白名单 → 通读 `git diff` → 亲跑 `pytest` + `ruff` → fast-forward 合入 `main` → 清理 worktree/分支。
 
 ## 4. 下次会话直接接续入口
-1. **入口 A（进入下一阶段前推荐先与用户确认优先级）——高价值实战项补强（M4.7）**：
-   - 详见 `notes/live_test_log.md` 待规划池：
-     - `REQ-13`（**高优**）：全局异常保底停机（跨凌晨 04:00 服务器日替刷新提示、突发登录助战友情点结算弹窗、游戏闪退/PlayTools 断连检测）；
-2. **入口 B——对齐并启动 Milestone 5（本地 Web 控制台）**：
-   - 先与用户对齐 Web UI 信息架构与交互设计再动工（不抢跑）：
-     - 核心控制台：任务编排、从者中文/别名下拉与剧本可视化编辑（支持 Chaldea 链接导入）、智能助战筛选（含 `REQ-12B` 基于外部数据库的多模组形态选择器、灵基/名/宝具名/等级/宝具/双星盘/冠位羁绊礼装/三态满破）、茶壶/风暴罐/苹果/羁绊守卫开关、实时日志与 SQLite 统计看板；
-     - 同步规划 `REQ-14`（个人从者仓库扫描 + 结算羁绊升级自动回写）与 `REQ-15`（羁绊最大化自动配队器，按 Cost / 职阶 / 冠位战 / 必上从者 / 羁绊上限穷举推荐）。
-   - 分工建议：FastAPI 后端 + 状态服务 + 配队搜索算法写 spec 交 Codex，前端页面与联调由主控主导。
+1. **入口 A（当前主线）——对齐并启动 Milestone 5（本地 Web 控制台）**：
+   - 核心后端基础设施（M0 ~ M4.7，`REQ-01~13` 与 `BUG-01~08`）已全部收口并 637 项单测全绿；
+   - 按 Web UI 设计方案评审确认技术栈与分期范围后启动实施（M5.1 核心控制台与实时运行 → M5.2 剧本工坊/多模组助战/模板裁切 → M5.3 个人从者仓库 `REQ-14` 与羁绊最大化配队器 `REQ-15`）；
+   - 分工建议：FastAPI 后端、RunCoordinator、从者仓库存储与羁绊配队求解算法写 spec 交 Codex，前端页面与联调由主控主导。
+2. **入口 B（按需补充）——实机联调抽检**：
+   - 待 Mac 解锁后可在「术之修炼场 初级」补跑一次 `REQ-11` 主被动联动进编队页抽检，及 `REQ-02` 冷启动过更新实机抽检。

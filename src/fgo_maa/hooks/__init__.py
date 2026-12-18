@@ -1,5 +1,13 @@
 """Public lifecycle hook API."""
 
+from fgo_maa.hooks.anomaly import (
+    AnomalyDetection,
+    AnomalyGuard,
+    AnomalyGuardConfig,
+    AnomalyKind,
+    classify_anomaly_ocr,
+    is_blank_or_crash_frame,
+)
 from fgo_maa.hooks.builtin import NotificationMessage, NotifierHook, TelemetryHook
 from fgo_maa.hooks.events import (
     HookBus,
@@ -32,6 +40,12 @@ from fgo_maa.hooks.teapot import (
 )
 
 __all__ = [
+    "AnomalyDetection",
+    "AnomalyGuard",
+    "AnomalyGuardConfig",
+    "AnomalyKind",
+    "classify_anomaly_ocr",
+    "is_blank_or_crash_frame",
     "BOND_SLOT_CENTERS_X_720P",
     "DROPS_SEARCH_ROI_720P",
     "BondGuardConfig",
