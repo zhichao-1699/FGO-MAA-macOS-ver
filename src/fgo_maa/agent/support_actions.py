@@ -47,8 +47,8 @@ class SupportCoords720p:
 
     REFRESH_BUTTON: tuple[int, int] = (930, 130)
     REFRESH_CONFIRM_YES: tuple[int, int] = (740, 555)
-    SCROLL_SWIPE_START: tuple[int, int] = (510, 610)
-    SCROLL_SWIPE_END: tuple[int, int] = (510, 175)
+    SCROLL_SWIPE_START: tuple[int, int] = (510, 580)
+    SCROLL_SWIPE_END: tuple[int, int] = (510, 290)
     SCROLL_DURATION_MS: int = 500
     SCROLL_TOP_CLICK: tuple[int, int] = (1255, 195)
     FIRST_SUPPORT_FALLBACK: tuple[int, int] = (510, 290)
@@ -138,6 +138,7 @@ class SupportSession:
             action_delay_sec=action_delay_sec,
             scroll_settle_sec=scroll_settle_sec,
             refresh_settle_sec=refresh_settle_sec,
+            max_iterations=max(120, (policy.max_updates + 1) * (policy.swipes_per_update + 6)),
         )
 
 

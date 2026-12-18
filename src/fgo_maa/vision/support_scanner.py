@@ -190,28 +190,34 @@ def _row_ocr_fields(boxes: tuple[OcrBox, ...], anchor_y: int) -> dict:
     append_seen = False
     for box in sorted(boxes, key=lambda b: (b.y, b.x)):
         dy = box.y - anchor_y
-        level = re.search(r"(?:等级|Lv\.?)\s*(\d+)", box.text, re.IGNORECASE)
-        if 50 <= box.x <= 230 and -25 <= dy <= 35 and level:
-            value = int(level[1])
-            if 1 <= value <= 120:
-                fields["servant_level"] = value
-        if 310 <= box.x <= 760:
-            if 95 <= dy <= 145 and level:
+        text = box.text.strip()
+        if 50 <= box.x <= 230 and -25 <= dy <= 35:
+            level = re.search(r"(\d{1,3})\s*/\s*\d{2,3}", text) or re.search(
+                r"(?:等级|级|級|Lv\.?)\s*(\d{1,3})", text, re.IGNORECASE
+            )
+            if level:
                 value = int(level[1])
-                if 1 <= value <= 5:
-                    fields["np_level"] = value
+                if 1 <= value <= 120:
+                    fields["servant_level"] = value
+        if 235 <= box.x <= 760:
+            if 95 <= dy <= 145:
+                np_match = re.search(r"(?:等级|级|級|Lv\.?)\s*([1-5])(?:\D|$)", text, re.IGNORECASE)
+                if np_match:
+                    fields["np_level"] = int(np_match[1])
             elif 55 <= dy <= 105:
-                name = box.text.replace("从者", "").strip(" :：")
-                if name:
+                if text in ("从者", "宝具"):
+                    continue
+                name = re.sub(r"^从者\s*[:：]?\s*", "", text).strip(" :：")
+                if name and name != "宝具":
                     names.append(name)
         if 990 <= box.x <= 1095 and 100 <= dy <= 165:
-            score = re.search(r"\+?(\d+)", box.text)
+            score = re.search(r"\+?(\d+)", text)
             if score and 0 <= int(score[1]) <= 999:
                 fields["class_score"] = int(score[1])
         if 815 <= box.x <= 1055 and 35 <= dy <= 100:
-            level = re.fullmatch(r"\s*(?:Lv\.?\s*)?(10|[1-9])\s*", box.text, re.IGNORECASE)
-            if level:
-                append[min(4, (box.x - 815) // 48)] = int(level[1])
+            app_match = re.fullmatch(r"\s*(?:Lv\.?\s*)?(10|[1-9])\s*", text, re.IGNORECASE)
+            if app_match:
+                append[min(4, (box.x - 815) // 48)] = int(app_match[1])
                 append_seen = True
     if names:
         fields["servant_name"] = " ".join(names)

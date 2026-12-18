@@ -169,7 +169,6 @@ def test_cooldown_and_reset():
 @pytest.mark.parametrize(
     ("fallback", "kind"),
     [
-        (SupportFallbackMode.FIRST, SupportActionKind.FALLBACK_FIRST),
         (SupportFallbackMode.MANUAL, SupportActionKind.WAIT_MANUAL),
         (SupportFallbackMode.ABORT, SupportActionKind.ABORT),
     ],
@@ -180,6 +179,12 @@ def test_exhausted_updates(fallback, kind, max_updates):
     for _ in range(max_updates):
         state.record_refresh(100)
     assert state.decide(SupportScreenSnapshot(), now=110).kind == kind
+
+
+def test_fallback_first_is_disallowed():
+    assert "first" not in {m.value for m in SupportFallbackMode}
+    with pytest.raises(ValueError):
+        SupportFallbackMode("first")
 
 
 @pytest.mark.parametrize(

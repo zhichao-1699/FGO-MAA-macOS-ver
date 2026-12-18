@@ -350,20 +350,31 @@ def test_launcher_classify_and_advance_boot_to_home() -> None:
 
 def test_auto_disable_skill_confirm_helpers_and_action_flow() -> None:
     confirm_boxes = (
-        OcrBox("是否使用技能？", 480, 250, 320, 40),
-        OcrBox("取消", 400, 410, 100, 40),
-        OcrBox("使用", 780, 410, 100, 40),
+        OcrBox("技能使用", 562, 164, 126, 34),
+        OcrBox("取消", 388, 406, 74, 38),
+        OcrBox("决定", 814, 406, 76, 38),
     )
-    assert detect_skill_confirm_dialog(confirm_boxes) == (450, 430)
+    assert detect_skill_confirm_dialog(confirm_boxes) == (425, 425)
     assert detect_skill_confirm_dialog((OcrBox("战斗速度", 900, 50, 120, 30),)) is None
 
-    settings_boxes = (
-        OcrBox("技能使用确认", 220, 320, 200, 36),
-        OcrBox("开", 720, 320, 70, 36),
-        OcrBox("关", 860, 320, 70, 36),
-        OcrBox("关闭", 590, 610, 100, 40),
+    # Calibrated real CN Battle Menu: single toggle immediately right of 技能使用确认,
+    # distinct from neighboring 宝具动画匀速 toggle at x=1110.
+    menu_on_boxes = (
+        OcrBox("技能使用确认", 706, 364, 150, 34),
+        OcrBox("开", 884, 368, 30, 30),
+        OcrBox("宝具动画匀速", 934, 364, 150, 34),
+        OcrBox("关", 1110, 366, 30, 30),
     )
-    assert find_skill_confirm_setting_toggle(settings_boxes) == (895, 338)
+    assert find_skill_confirm_setting_toggle(menu_on_boxes) == (899, 383)
+
+    # When already OFF ('关'), must return None so we never accidentally re-enable it.
+    menu_off_boxes = (
+        OcrBox("技能使用确认", 706, 364, 150, 34),
+        OcrBox("关", 884, 366, 30, 32),
+        OcrBox("宝具动画匀速", 934, 364, 150, 34),
+        OcrBox("开", 1110, 366, 30, 30),
+    )
+    assert find_skill_confirm_setting_toggle(menu_off_boxes) is None
 
     # Full action flow when auto_disable_skill_confirm=True
     plan = BattlePlan(
@@ -384,8 +395,7 @@ def test_auto_disable_skill_confirm_helpers_and_action_flow() -> None:
     ocr = _MockOcr(
         [
             confirm_boxes,
-            (OcrBox("战斗设置", 580, 280, 140, 40),),
-            settings_boxes,
+            menu_on_boxes,
         ]
     )
     session = BattleSession.from_battle_dir(
@@ -402,11 +412,12 @@ def test_auto_disable_skill_confirm_helpers_and_action_flow() -> None:
     turn_action = FgoM2BattleTurnAction(session)
     turn_action._execute_action(ctx, ServantSkillAction(servant=1, skill=1))
 
-    # Expected: skill (1,1) -> cancel confirm -> menu -> settings -> OFF -> close -> re-tap (1,1)
+    # Expected: skill (1,1) -> cancel -> Battle Menu -> toggle OFF -> close X -> re-tap (1,1)
     assert ctrl.clicks[0] == BattleCoords720p.SERVANT_SKILLS[(1, 1)]
-    assert (450, 430) in ctrl.clicks
+    assert (425, 425) in ctrl.clicks
     assert BattleCoords720p.BATTLE_MENU_BUTTON in ctrl.clicks
-    assert (895, 338) in ctrl.clicks
+    assert (899, 383) in ctrl.clicks
+    assert BattleCoords720p.BATTLE_MENU_CLOSE in ctrl.clicks
     assert ctrl.clicks[-1] == BattleCoords720p.SERVANT_SKILLS[(1, 1)]
 
 
@@ -493,7 +504,8 @@ def test_support_prefers_friend_when_friends_only_is_false_and_allows_non_friend
         servant_names=("Archetype: Earth",),
         friends_only=False,
     )
-    assert policy.swipes_per_update == 18
+    assert policy.swipes_per_update == 25
+    assert policy.max_updates == 5
     assert policy.fallback is SupportFallbackMode.MANUAL
     sm = SupportSelectionStateMachine(policy)
 
@@ -526,3 +538,35 @@ def test_support_prefers_friend_when_friends_only_is_false_and_allows_non_friend
     )
     assert dec2.kind is SupportActionKind.SELECT_ROW
     assert dec2.row == non_friend
+
+
+def test_row_ocr_fields_handles_merged_prefix_and_slash_level() -> None:
+    from fgo_maa.vision.support_scanner import _row_ocr_fields
+
+    anchor_y = 368
+    boxes = (
+        OcrBox("3期120/120", 74, 356, 133, 40),
+        OcrBox("从者U-奥尔加玛丽", 250, 451, 274, 29),
+        OcrBox("宝具 空想具现化 級5", 248, 488, 306, 26),
+        OcrBox("+62", 1020, 505, 50, 26),
+    )
+    fields = _row_ocr_fields(boxes, anchor_y)
+    assert fields["servant_level"] == 120
+    assert fields["servant_name"] == "U-奥尔加玛丽"
+    assert fields["np_level"] == 5
+    assert fields["class_score"] == 62
+
+
+def test_fga_importer_downgrades_legacy_fallback_first_to_manual() -> None:
+    from fgo_maa.domain.support_policy import SupportFallbackMode
+    from fgo_maa.importers import import_fga_config
+
+    plan = import_fga_config(
+        {
+            "autoskill_cmd": "a,#,b",
+            "support_selection_mode": "preferred",
+            "support_fallback": "first",
+        }
+    )
+    assert plan.support is not None
+    assert plan.support.fallback is SupportFallbackMode.MANUAL

@@ -400,6 +400,7 @@ def _build_support_policy_override(
     support_min_append = getattr(args, "support_min_append", None)
     support_fallback = getattr(args, "support_fallback", None)
     support_swipes = getattr(args, "support_swipes", None)
+    support_max_updates = getattr(args, "support_max_updates", None)
 
     has_cli_override = any(
         [
@@ -418,6 +419,7 @@ def _build_support_policy_override(
             support_min_append is not None,
             support_fallback is not None,
             support_swipes is not None,
+            support_max_updates is not None,
         ]
     )
     if not has_cli_override:
@@ -477,6 +479,8 @@ def _build_support_policy_override(
         updates["fallback"] = SupportFallbackMode(support_fallback)
     if support_swipes is not None:
         updates["swipes_per_update"] = int(support_swipes)
+    if support_max_updates is not None:
+        updates["max_updates"] = int(support_max_updates)
     return SupportPolicy.model_validate({**base.model_dump(), **updates})
 
 
@@ -1021,6 +1025,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--support-swipes",
         type=int,
         help="Max downward swipes per refresh pass (default: 18; stops early at list bottom)",
+    )
+    run.add_argument(
+        "--support-max-updates",
+        type=int,
+        help="Max support list refreshes before stopping (default: 5, max: 30)",
     )
     run.add_argument(
         "--support-templates-dir",

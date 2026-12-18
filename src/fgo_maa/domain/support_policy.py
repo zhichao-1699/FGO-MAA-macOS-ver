@@ -12,7 +12,6 @@ class SupportSelectionMode(StrEnum):
 
 
 class SupportFallbackMode(StrEnum):
-    FIRST = "first"
     MANUAL = "manual"
     ABORT = "abort"
 
@@ -77,8 +76,8 @@ class SupportPolicy(BaseModel):
 
     friends_only: bool = False
     skill_max: tuple[bool, bool, bool] = (False, False, False)
-    swipes_per_update: int = Field(default=18, ge=0, le=30)
-    max_updates: int = Field(default=3, ge=0, le=30)
+    swipes_per_update: int = Field(default=25, ge=0, le=30)
+    max_updates: int = Field(default=5, ge=0, le=30)
     refresh_cooldown_sec: float = Field(default=10.0, ge=0.0, le=60.0)
     fallback: SupportFallbackMode = SupportFallbackMode.MANUAL
     min_np_level: int = Field(default=1, ge=1, le=5)
@@ -319,7 +318,6 @@ class SupportSelectionStateMachine:
             )
         return SupportDecision(
             kind={
-                SupportFallbackMode.FIRST: SupportActionKind.FALLBACK_FIRST,
                 SupportFallbackMode.MANUAL: SupportActionKind.WAIT_MANUAL,
                 SupportFallbackMode.ABORT: SupportActionKind.ABORT,
             }[self.policy.fallback]

@@ -178,7 +178,9 @@ def _parse_fga_support(data: Mapping[str, Any]) -> SupportPolicy | None:
     except ValueError as exc:
         raise PlanParseError(f"invalid FGA support_class: {raw_class!r}") from exc
 
-    raw_fallback = str(data.get("support_fallback", "first")).lower()
+    raw_fallback = str(data.get("support_fallback", "manual")).lower()
+    if raw_fallback == "first":
+        raw_fallback = "manual"
     try:
         fallback = SupportFallbackMode(raw_fallback)
     except ValueError as exc:

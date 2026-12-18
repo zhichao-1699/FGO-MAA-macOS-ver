@@ -113,11 +113,11 @@ class BattleCoords720p:
         5: (1150, 515),
     }
 
-    SKILL_CONFIRM_OK: tuple[int, int] = (840, 425)
-    SKILL_CONFIRM_CANCEL: tuple[int, int] = (440, 425)
-    BATTLE_MENU_BUTTON: tuple[int, int] = (1105, 290)
-    BATTLE_MENU_SETTINGS_BUTTON: tuple[int, int] = (640, 300)
-    BATTLE_SETTINGS_CLOSE: tuple[int, int] = (640, 625)
+    SKILL_CONFIRM_OK: tuple[int, int] = (852, 425)
+    SKILL_CONFIRM_CANCEL: tuple[int, int] = (425, 425)
+    BATTLE_MENU_BUTTON: tuple[int, int] = (1192, 205)
+    BATTLE_MENU_SKILL_CONFIRM_TOGGLE: tuple[int, int] = (899, 383)
+    BATTLE_MENU_CLOSE: tuple[int, int] = (1176, 114)
     SPEEDUP_DISMISS: tuple[int, int] = (1130, 470)
 
     SERVANT_OPEN_DETAILS: dict[int, tuple[int, int]] = {
@@ -245,22 +245,39 @@ def detect_skill_confirm_dialog(boxes: tuple[OcrBox, ...]) -> tuple[int, int] | 
 
 
 def find_skill_confirm_setting_toggle(boxes: tuple[OcrBox, ...]) -> tuple[int, int] | None:
-    """Locate the OFF button on the '技能使用确认' row inside Battle Settings."""
-    label_y: int | None = None
+    """Locate the Battle Menu toggle for '技能使用确认' if it is currently ON ('开'/'ON').
+
+    In CN FGO Battle Menu (`1280x720`), '技能使用确认' sits directly on the Battle Menu
+    with a single circular toggle immediately to its right (left of '宝具动画匀速').
+    Returns the toggle center ONLY when it is currently ON so clicking turns it OFF;
+    returns None if already OFF ('关'/'OFF') or not visible.
+    """
+    label_box: OcrBox | None = None
     for box in boxes:
         if any(kw in box.text for kw in ("技能使用确认", "使用确认", "技能确认")):
-            label_y = box.y + box.h // 2
+            label_box = box
             break
-    if label_y is None:
+    if label_box is None:
         return None
-    same_row = [box for box in boxes if abs((box.y + box.h // 2) - label_y) <= 36 and box.x >= 500]
-    for box in same_row:
-        if any(kw in box.text for kw in ("关", "OFF", "关闭", "否")):
-            return (box.x + box.w // 2, box.y + box.h // 2)
-    if same_row:
-        # Fallback: rightmost toggle button on that row.
-        rightmost = max(same_row, key=lambda b: b.x)
-        return (rightmost.x + rightmost.w // 2, rightmost.y + rightmost.h // 2)
+    label_cy = label_box.y + label_box.h // 2
+    label_right = label_box.x + label_box.w
+    # Only consider boxes immediately to the right of '技能使用确认' so we never click
+    # the neighboring '宝具动画匀速' toggle further right.
+    nearby = [
+        box
+        for box in boxes
+        if box is not label_box
+        and abs((box.y + box.h // 2) - label_cy) <= 36
+        and label_right - 4 <= box.x <= label_right + 100
+    ]
+    if not nearby:
+        return None
+    toggle = min(nearby, key=lambda b: b.x)
+    cleaned = toggle.text.strip().upper()
+    if any(kw in cleaned for kw in ("关", "OFF", "关闭", "否")):
+        return None
+    if any(kw in cleaned for kw in ("开", "ON", "开启", "是")):
+        return (toggle.x + toggle.w // 2, toggle.y + toggle.h // 2)
     return None
 
 
@@ -375,9 +392,13 @@ class FgoM2BattleTurnAction(CustomAction):
             self._capture_details_face_cards(context, obs.needs_face_capture)
 
     def _maybe_disable_skill_confirmation(
-        self, context: Context, skill_pos: tuple[int, int]
+        self,
+        context: Context,
+        skill_pos: tuple[int, int],
+        *,
+        reopen_pos: tuple[int, int] | None = None,
     ) -> bool:
-        """If an unexpected Skill Confirmation dialog popped up, disable it in Battle Settings."""
+        """If an unexpected Skill Confirmation dialog popped up, disable it in Battle Menu."""
         if (
             not self._session.auto_disable_skill_confirm
             or self._session._skill_confirm_checked
@@ -393,37 +414,33 @@ class FgoM2BattleTurnAction(CustomAction):
         if cancel_pos is None:
             return False
 
-        logger.info("Detected Skill Confirmation dialog; auto-disabling in Battle Settings")
-        delay = max(self._session.action_delay_sec, 0.45)
+        print(
+            f"  [SkillConfirm] Detected unexpected Skill Confirmation dialog; "
+            f"canceling at {cancel_pos} and disabling in Battle Menu",
+            flush=True,
+        )
+        logger.info("Detected Skill Confirmation dialog; auto-disabling in Battle Menu")
+        delay = max(self._session.action_delay_sec, 0.55)
         self._tap(context, cancel_pos, delay)
-        self._tap(context, BattleCoords720p.BATTLE_MENU_BUTTON, delay)
+        self._tap(context, BattleCoords720p.BATTLE_MENU_BUTTON, max(delay, 0.7))
 
-        # Open Battle Settings tab/button via OCR if visible, else fallback coordinate.
         menu_frame = _screencap_fresh(context)
-        settings_pos = BattleCoords720p.BATTLE_MENU_SETTINGS_BUTTON
         if menu_frame is not None and menu_frame.size:
-            for box in self._session.ocr_engine.recognize(menu_frame):
-                if any(kw in box.text for kw in ("战斗设置", "游戏设置", "设置")):
-                    settings_pos = (box.x + box.w // 2, box.y + box.h // 2)
-                    break
-        self._tap(context, settings_pos, delay)
-
-        settings_frame = _screencap_fresh(context)
-        if settings_frame is not None and settings_frame.size:
-            boxes = self._session.ocr_engine.recognize(settings_frame)
+            boxes = self._session.ocr_engine.recognize(menu_frame)
             toggle_pos = find_skill_confirm_setting_toggle(boxes)
             if toggle_pos is not None:
+                print(
+                    f"  [SkillConfirm] Toggling '技能使用确认' OFF at {toggle_pos}",
+                    flush=True,
+                )
                 self._tap(context, toggle_pos, delay)
-            close_pos = BattleCoords720p.BATTLE_SETTINGS_CLOSE
-            for box in boxes:
-                if "关闭" in box.text and box.y >= 480:
-                    close_pos = (box.x + box.w // 2, box.y + box.h // 2)
-                    break
-            self._tap(context, close_pos, delay)
-        else:
-            self._tap(context, BattleCoords720p.BATTLE_SETTINGS_CLOSE, delay)
+            else:
+                logger.info("Battle Menu '技能使用确认' toggle not ON or not found; skipping click")
+        self._tap(context, BattleCoords720p.BATTLE_MENU_CLOSE, max(delay, 0.6))
 
         self._wait_idle(context, timeout_sec=6.0)
+        if reopen_pos is not None:
+            self._tap(context, reopen_pos)
         self._tap(context, skill_pos)
         return True
 
@@ -456,9 +473,14 @@ class FgoM2BattleTurnAction(CustomAction):
             if self._session.pre_skill_delay_sec > 0:
                 time.sleep(self._session.pre_skill_delay_sec)
             self._tap(context, BattleCoords720p.MASTER_SKILL_TOGGLE)
-            self._tap(context, BattleCoords720p.MASTER_SKILLS[action.skill])
+            m_pos = BattleCoords720p.MASTER_SKILLS[action.skill]
+            self._tap(context, m_pos)
             if self._session.state.skill_confirmation:
                 self._tap(context, BattleCoords720p.SKILL_CONFIRM_OK)
+            else:
+                self._maybe_disable_skill_confirmation(
+                    context, m_pos, reopen_pos=BattleCoords720p.MASTER_SKILL_TOGGLE
+                )
             if action.target is not None:
                 self._click_target(context, action.target)
             if not self._session.no_speedup_tap:
