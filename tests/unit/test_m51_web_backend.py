@@ -499,3 +499,12 @@ def test_websocket_disconnect_unsubscribes(client):
         assert websocket.receive_json()["type"] == "init"
         assert len(coordinator._subscribers) == 1
     assert len(coordinator._subscribers) == 0
+
+
+def test_cli_web_subcommand_defaults():
+    from fgo_maa.cli import build_parser
+
+    args = build_parser().parse_args(["web", "--port", "9000", "--no-browser"])
+    assert args.command == "web"
+    assert args.port == 9000
+    assert args.no_browser is True

@@ -894,6 +894,29 @@ def _cmd_lookup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_web(args: argparse.Namespace) -> int:
+    import threading
+    import webbrowser
+
+    import uvicorn
+
+    from fgo_maa.web import create_app
+
+    project_root = Path(args.project_root).resolve()
+    app = create_app(
+        project_root=project_root,
+        telemetry_db=Path(args.telemetry_db) if args.telemetry_db else None,
+        presets_path=Path(args.presets) if args.presets else None,
+        log_dir=Path(args.log_dir) if args.log_dir else None,
+    )
+    url = f"http://127.0.0.1:{args.port}"
+    print(f"FGO-MAA Local Web Console listening on {url} (localhost only)", flush=True)
+    if not args.no_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fgo-maa",
@@ -1350,6 +1373,22 @@ def build_parser() -> argparse.ArgumentParser:
     lookup.add_argument("--servant-db", help="Optional path to servant metadata JSON")
     lookup.add_argument("--master-db", help="Optional path to master equip metadata JSON")
     lookup.set_defaults(func=_cmd_lookup)
+
+    web = subparsers.add_parser(
+        "web",
+        help="Launch the local-only Web Console on http://127.0.0.1:<port>",
+    )
+    web.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
+    web.add_argument("--project-root", default=".", help="Project root path")
+    web.add_argument("--telemetry-db", help="Optional override path for telemetry SQLite DB")
+    web.add_argument("--presets", help="Optional override path for presets JSON file")
+    web.add_argument("--log-dir", help="Optional override path for MaaFramework logs & anomalies")
+    web.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not automatically open the browser tab on startup",
+    )
+    web.set_defaults(func=_cmd_web)
 
     return parser
 

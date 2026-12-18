@@ -1,6 +1,6 @@
 # fgo-maa
 
-- **状态**：active（M0 ~ M4.7 全部核心功能与 `REQ-01~13` / `BUG-01~08` 全部收口，637 项单测全绿 + 29 张实图异常保护零误报；已进入 **Milestone 5 本地 Web 控制台**设计对齐阶段）
+- **状态**：active（M0 ~ M4.7 核心底座 + **M5.1 本地 Web 控制台初版**已完成并 665 项单测全绿；`fgo-maa web` 可在 `http://127.0.0.1:8765` 一键启动预览，待用户验收 UI 效果后推进 M5.2/M5.3）
 - **目标**：基于 MaaFramework 面向 Apple Silicon Mac (`macOS 27.3`) + PlayCover 国服 FGO，原生重构 FGA 核心逻辑，构建支持双层扩展与本地 Web 控制台的 FGO 自动化工具，并实践规范驱动的 Antigravity + Codex 多 Agent 联合开发。
 
 ## 主控 Agent（Antigravity）工作准则（本子项目全局硬规则）
@@ -38,7 +38,8 @@
 - [x] **Milestone 4 完成（扩展生态与效率工具）**：Codex（`gpt-6-astra medium`）并行完成 `M4-01`（`hooks/` 生命周期事件总线 + 线程安全 SQLite `TelemetryStore` + JSONL 导出）与 `M4-02`（`chaldea_importer.py` + `tasks/` 注册表与抽箱/礼物盒 OCR 筛选/普通+附加技能升级/每日队列 4 套状态机）；主控完成实机星见茶壶模板（`teapot_off.png`）与 `TeapotHook`（含配额用尽自动关回）、Runner 事件总线整合与 `stats`/`task` CLI（484 项测试全绿）
 - [x] **Milestone 4.5 完成（BBchannel 对标核心增强）**：Codex（`gpt-6-astra medium`）并行完成 `M4.5-01`（发牌条件技能 + 逐槽多档/暴击选卡 + 补刀策略 + 令咒回血 + 助战宝具/附加技能/冠位双礼装筛选）与 `M4.5-02`（可控吃苹果顺延/圣晶石安全锁 + 满羁绊/掉落达标停机/防卡死留证 + 从者/御主别名元数据检索）；主控完成 720p `bond_max` / `refill` 实机模板裁剪、`agent/refill_actions.py`、`battle_actions.py` / `runner.py` / `cli.py`（`--refill`/`--stop-on-max-bond`/`--drop-stop`/`lookup`）全链路集成（566 项测试全绿）
 - [x] **Milestone 4.6 ~ 4.7 完成（实机收口 + 冠位/主被动/异常保护全通）**：修复 `BUG-01~08` 并落地 `REQ-01~13`——Apple Vision 离线 OCR、Chaldea Laplace 分享链接直导、纯 OCR 助战筛选（290px 滑距、移除 `fallback=first`、同模组异名灵基自动展开、从者名+宝具名多形态筛选、冠位战 3 礼装+双星盘 `+62/+16` + 羁绊礼装 `NP50%/默认` + `no_more_grand` 提前刷新、双场景「技能显示切换」主被动 3+5 技能逐槽读数与懒切换合并）、冠位编队双开关弹窗、满 9 绊停机、首通退回与续刷「上次执行」、战斗菜单自动关「技能使用确认」、以及全局异常保护（日替/友情点/维护/断网/黑屏闪退/断连留证即停，29 实图 0 误报）（637 项测试全绿）
-- [ ] **Milestone 5（本地 Web 控制台）**：设计方案对齐中（涵盖任务与实时监控、剧本工坊、多模组助战 `REQ-12B`、个人从者仓库 `REQ-14` 与羁绊最大化配队器 `REQ-15`）
+- [x] **Milestone 5.1 完成（本地 Web 控制台 MVP 初版）**：Codex（`gpt-6-astra medium`）完成 `M5.1-01` FastAPI 仅本机环回后端（`src/fgo_maa/web/`：`RunCoordinator`、`PresetStore`、`WebSocket` 实时推送、Chaldea/FGA/YAML 导入、多模组从者目录、遥测/异常留证与 27 项单测）；主控完成审阅加固（补齐 IPv6 `::1` 环回）、`fgo-maa web` CLI 与 React + Vite + Tailwind v4 + TypeScript 迦勒底暗色终端前端（总览监控 / 剧本工坊 / 多模组智能助战 / 护肝与工具箱 / 暗亮切换 + M5.3 仓库与羁绊配队器预览）（665 项测试全绿）
+- [ ] 待用户预览 M5.1 效果并确认调整意见后，继续推进 **M5.2**（Atlas Academy CN 离线图鉴同步 + 截屏框选裁切模板）与 **M5.3**（`REQ-14` 个人从者仓库 + Chaldea JSON 导入 + 灵基一览扫描与羁绊回写、`REQ-15` 羁绊最大化自动配队器）
 
 ## 延伸记录（按需查阅）
 - `notes/handoff.md`：**跨会话无缝交接快照**（M4.6 实机验收后完整基线、本机环境备忘、Codex 派单配方与下阶段接续入口）

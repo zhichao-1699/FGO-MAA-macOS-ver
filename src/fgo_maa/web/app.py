@@ -63,16 +63,20 @@ class _LocalOnly:
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] in ("http", "websocket"):
             headers = dict(scope.get("headers", []))
-            host = headers.get(b"host", b"").decode().split(":")[0]
+            raw_host = headers.get(b"host", b"").decode()
+            try:
+                host = urlsplit(f"http://{raw_host}").hostname or ""
+            except ValueError:
+                host = ""
             peer = (scope.get("client") or ("", 0))[0]
             # testclient is Starlette's in-process transport, never a network peer.
-            local = {"127.0.0.1", "localhost", "testclient", "testserver"}
+            local = {"127.0.0.1", "::1", "localhost", "testclient", "testserver"}
             origin = headers.get(b"origin")
             try:
                 origin_ok = origin is None or urlsplit(origin.decode()).hostname in local
             except ValueError:
                 origin_ok = False
-            if peer not in {"127.0.0.1", "testclient"} or host not in local or not origin_ok:
+            if peer not in {"127.0.0.1", "::1", "testclient"} or host not in local or not origin_ok:
                 if scope["type"] == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
                 else:

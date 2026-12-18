@@ -29,6 +29,11 @@ tmp/
 .env.*
 local_config.yaml
 
+# Web frontend dependencies & local runtime user data
+web/node_modules/
+src/fgo_maa/web/static/
+data/
+
 # macOS / Editor clutter
 .DS_Store
 ._*
