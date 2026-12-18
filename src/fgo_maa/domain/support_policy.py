@@ -59,6 +59,12 @@ class MlbFilterMode(StrEnum):
     NON_MLB_ONLY = "non_mlb_only"
 
 
+class SkillDisplayMode(StrEnum):
+    ACTIVE = "active"
+    APPEND = "append"
+    UNKNOWN = "unknown"
+
+
 class SupportPolicy(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -78,6 +84,7 @@ class SupportPolicy(BaseModel):
 
     friends_only: bool = False
     skill_max: tuple[bool, bool, bool] = (False, False, False)
+    min_skill_levels: tuple[int, int, int] = (0, 0, 0)
     swipes_per_update: int = Field(default=25, ge=0, le=30)
     max_updates: int = Field(default=5, ge=0, le=30)
     refresh_cooldown_sec: float = Field(default=10.0, ge=0.0, le=60.0)
@@ -96,6 +103,8 @@ class SupportPolicy(BaseModel):
         if self.mlb_only or self.mlb_mode == MlbFilterMode.MLB_ONLY:
             object.__setattr__(self, "mlb_mode", MlbFilterMode.MLB_ONLY)
             object.__setattr__(self, "mlb_only", True)
+        if any(not 0 <= level <= 10 for level in self.min_skill_levels):
+            raise ValueError("min_skill_levels must be in 0..10")
         if any(not 0 <= level <= 10 for level in self.min_append_levels):
             raise ValueError("min_append_levels must be in 0..10")
         return self
@@ -120,6 +129,7 @@ class SupportRowCandidate(BaseModel):
     is_mlb: bool = False
     is_friend: bool = False
     skills_maxed: tuple[bool, bool, bool] = (False, False, False)
+    skill_levels: tuple[int, int, int] | None = None
     np_level: int | None = Field(default=None, ge=1, le=5)
     servant_level: int | None = Field(default=None, ge=1, le=120)
     append_skills_maxed: tuple[bool, bool, bool, bool, bool] = (False,) * 5
@@ -137,6 +147,7 @@ class SupportScreenSnapshot(BaseModel):
     rows: tuple[SupportRowCandidate, ...] = ()
     scrollbar: ScrollbarState = ScrollbarState.TOP
     no_supports_found: bool = False
+    skill_display_mode: SkillDisplayMode = SkillDisplayMode.UNKNOWN
 
 
 class SupportDecision(BaseModel):
@@ -167,6 +178,15 @@ def _matches_np_query(query: str, actual: str) -> bool:
     return False
 
 
+def policy_skill_requirements(policy: SupportPolicy) -> tuple[bool, bool]:
+    """Return `(needs_active_skills, needs_append_skills)` for `policy`."""
+    needs_active = any(policy.skill_max) or any(level > 0 for level in policy.min_skill_levels)
+    needs_append = any(policy.append_skill_max) or any(
+        level > 0 for level in policy.min_append_levels
+    )
+    return needs_active, needs_append
+
+
 def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> bool:
     """Return True if a scanned support row satisfies every requirement in `policy`."""
 
@@ -192,11 +212,24 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
         row.grand_score is None or row.grand_score < policy.min_grand_score
     ):
         return False
+    effective_skill_levels = (
+        row.skill_levels
+        if row.skill_levels is not None
+        else tuple(10 if maxed else 0 for maxed in row.skills_maxed)
+    )
     if any(
         required > actual
-        for required, actual in zip(
-            policy.min_append_levels, row.append_levels or (0,) * 5, strict=True
-        )
+        for required, actual in zip(policy.min_skill_levels, effective_skill_levels, strict=True)
+    ):
+        return False
+    effective_append_levels = (
+        row.append_levels
+        if row.append_levels is not None
+        else tuple(10 if maxed else 0 for maxed in row.append_skills_maxed)
+    )
+    if any(
+        required > actual
+        for required, actual in zip(policy.min_append_levels, effective_append_levels, strict=True)
     ):
         return False
     if policy.mlb_mode == MlbFilterMode.NON_MLB_ONLY:
@@ -216,8 +249,10 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
         (policy.friends_only and not row.is_friend)
         or (policy.servants and row.matched_servant not in policy.servants)
         or any(
-            required and not actual
-            for required, actual in zip(policy.skill_max, row.skills_maxed, strict=True)
+            required and not (actual or (lvl >= 10))
+            for required, actual, lvl in zip(
+                policy.skill_max, row.skills_maxed, effective_skill_levels, strict=True
+            )
         )
         or (
             policy.min_np_level > 1 and (row.np_level is None or row.np_level < policy.min_np_level)
@@ -227,9 +262,12 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
             and (row.servant_level is None or row.servant_level < policy.min_servant_level)
         )
         or any(
-            required and not actual
-            for required, actual in zip(
-                policy.append_skill_max, row.append_skills_maxed, strict=True
+            required and not (actual or (lvl >= 10))
+            for required, actual, lvl in zip(
+                policy.append_skill_max,
+                row.append_skills_maxed,
+                effective_append_levels,
+                strict=True,
             )
         )
         or (policy.grand_servant and not row.is_grand)

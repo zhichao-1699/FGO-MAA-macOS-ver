@@ -23,12 +23,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _make_row(**kwargs) -> SupportRowCandidate:
-    return SupportRowCandidate(
-        row_index=0,
-        click_point=(510, 290),
-        row_box=(48, 195, 1145, 185),
-        **kwargs,
-    )
+    defaults = {
+        "row_index": 0,
+        "click_point": (510, 290),
+        "row_box": (48, 195, 1145, 185),
+    }
+    defaults.update(kwargs)
+    return SupportRowCandidate(**defaults)
 
 
 def test_expand_same_kit_ascension_names_and_catalog_alias() -> None:
@@ -301,3 +302,173 @@ def test_live_grand_support_and_party_fixtures_template_detection() -> None:
         )
         assert sp.found and sp.is_on is False
         assert tp.found and tp.is_on is False
+
+
+def test_skill_display_mode_toggle_and_merge_in_support_action() -> None:
+    import numpy as np
+
+    from fgo_maa.agent.support_actions import (
+        FgoM3SupportSelectAction,
+        SupportCoords720p,
+        SupportSession,
+    )
+    from fgo_maa.domain.support_policy import (
+        ScrollbarState,
+        SkillDisplayMode,
+        SupportScreenSnapshot,
+        SupportSelectionMode,
+    )
+
+    class _SeqScanner:
+        def __init__(self, snaps: list[SupportScreenSnapshot]) -> None:
+            self._snaps = list(snaps)
+            self.calls = 0
+
+        def scan(self, frame, **kwargs) -> SupportScreenSnapshot:
+            idx = min(self.calls, len(self._snaps) - 1)
+            self.calls += 1
+            return self._snaps[idx]
+
+    class _Job:
+        succeeded = True
+
+        def wait(self):
+            return self
+
+    class _FakeCtrl:
+        def __init__(self) -> None:
+            self.clicks: list[tuple[int, int]] = []
+            self.swipes: list[tuple[int, int, int, int]] = []
+            self.cached_image = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        def post_screencap(self):
+            return _Job()
+
+        def post_click(self, x: int, y: int):
+            self.clicks.append((x, y))
+            return _Job()
+
+        def post_swipe(self, x1: int, y1: int, x2: int, y2: int, dur: int):
+            self.swipes.append((x1, y1, x2, y2))
+            return _Job()
+
+    class _FakeTasker:
+        def __init__(self, ctrl) -> None:
+            self.controller = ctrl
+
+    class _FakeCtx:
+        def __init__(self, ctrl) -> None:
+            self.tasker = _FakeTasker(ctrl)
+            self.overrides: list[tuple[str, list[str]]] = []
+
+        def override_next(self, node: str, next_nodes: list[str]) -> None:
+            self.overrides.append((node, next_nodes))
+
+    class _Arg:
+        node_name = "Support_SelectFirst"
+
+    # Combined Active + Append policy:
+    # Page 1 has non-matching servant -> must NOT waste clicks toggling skill display!
+    # Page 2 has matching servant passing Active (10,10,10) -> clicks SKILL_DISPLAY_TOGGLE,
+    # reads Append (6,10,6,6,10), merges both, and clicks the matching row!
+    policy = SupportPolicy(
+        mode=SupportSelectionMode.PREFERRED,
+        servant_names=("杜尔伽",),
+        min_skill_levels=(10, 10, 10),
+        min_append_levels=(6, 10, 6, 6, 10),
+    )
+    snap_page1 = SupportScreenSnapshot(
+        rows=(
+            _make_row(
+                servant_name="幼体／提亚马特",
+                skill_levels=(10, 10, 10),
+                skills_maxed=(True, True, True),
+            ),
+        ),
+        scrollbar=ScrollbarState.TOP,
+        skill_display_mode=SkillDisplayMode.ACTIVE,
+    )
+    snap_page2_active = SupportScreenSnapshot(
+        rows=(
+            _make_row(
+                servant_name="杜尔伽",
+                click_point=(510, 487),
+                skill_levels=(10, 10, 10),
+                skills_maxed=(True, True, True),
+            ),
+        ),
+        scrollbar=ScrollbarState.MOVED,
+        skill_display_mode=SkillDisplayMode.ACTIVE,
+    )
+    snap_page2_append = SupportScreenSnapshot(
+        rows=(
+            _make_row(
+                servant_name="杜尔伽",
+                click_point=(510, 487),
+                append_levels=(6, 10, 6, 6, 10),
+                append_skills_maxed=(False, True, False, False, True),
+            ),
+        ),
+        scrollbar=ScrollbarState.MOVED,
+        skill_display_mode=SkillDisplayMode.APPEND,
+    )
+    ctrl = _FakeCtrl()
+    ctx = _FakeCtx(ctrl)
+    session = SupportSession(
+        policy=policy,
+        scanner=_SeqScanner([snap_page1, snap_page2_active, snap_page2_append]),  # type: ignore[arg-type]
+        action_delay_sec=0.0,
+        scroll_settle_sec=0.0,
+        refresh_settle_sec=0.0,
+        sleeper=lambda _s: None,
+    )
+    res = FgoM3SupportSelectAction(session).run(ctx, _Arg())  # type: ignore[arg-type]
+    assert res.success is True
+    assert len(ctrl.swipes) == 1
+    assert ctrl.clicks == [SupportCoords720p.SKILL_DISPLAY_TOGGLE, (510, 487)]
+
+
+def test_cli_support_min_skill_parsing() -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "run",
+            "--project-root",
+            str(PROJECT_ROOT),
+            "--support-min-skill",
+            "10,9,10",
+            "--support-min-append",
+            "0,10,0,0,6",
+        ]
+    )
+    policy = _build_support_policy_override(args, None)
+    assert policy is not None
+    assert policy.min_skill_levels == (10, 9, 10)
+    assert policy.min_append_levels == (0, 10, 0, 0, 6)
+
+
+@pytest.mark.skipif(
+    not (PROJECT_ROOT / "tests/fixtures/grand_support/grand_support_append_01.png").exists()
+    or not (PROJECT_ROOT / "tests/fixtures/support/support_append_01.png").exists(),
+    reason="Local Append skill fixtures not present",
+)
+def test_live_append_mode_fixtures_locked_and_ten_detection() -> None:
+    from fgo_maa.domain.support_policy import SkillDisplayMode
+
+    scanner = SupportScreenScanner.from_support_dir(
+        PROJECT_ROOT / "assets/resource/server/cn/image/support"
+    )
+    g_app = cv2.imread(
+        str(PROJECT_ROOT / "tests/fixtures/grand_support/grand_support_append_01.png")
+    )
+    n_app = cv2.imread(str(PROJECT_ROOT / "tests/fixtures/support/support_append_01.png"))
+    gs = scanner.scan(g_app, enable_ocr=False)
+    ns = scanner.scan(n_app, enable_ocr=False)
+
+    assert gs.skill_display_mode is SkillDisplayMode.APPEND
+    assert gs.rows[0].append_levels == (0, 10, 0, 10, 10)
+    assert gs.rows[1].append_levels == (10, 10, 0, 10, 0)
+
+    assert ns.skill_display_mode is SkillDisplayMode.APPEND
+    assert ns.rows[0].append_levels == (0, 10, 0, 10, 10)
+    assert ns.rows[1].append_skills_maxed == (False, True, False, False, True)

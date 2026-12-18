@@ -401,6 +401,7 @@ def _build_support_policy_override(
     support_min_np = getattr(args, "support_min_np", None)
     support_min_class_score = getattr(args, "support_min_class_score", None)
     support_min_grand_score = getattr(args, "support_min_grand_score", None)
+    support_min_skill = getattr(args, "support_min_skill", None)
     support_min_append = getattr(args, "support_min_append", None)
     support_grand = bool(getattr(args, "support_grand", False))
     support_grand_bond_ce = getattr(args, "support_grand_bond_ce", None)
@@ -425,6 +426,7 @@ def _build_support_policy_override(
             support_min_np is not None,
             support_min_class_score is not None,
             support_min_grand_score is not None,
+            support_min_skill is not None,
             support_min_append is not None,
             support_grand,
             support_grand_bond_ce is not None,
@@ -452,6 +454,7 @@ def _build_support_policy_override(
             support_min_np is not None,
             support_min_class_score is not None,
             support_min_grand_score is not None,
+            support_min_skill is not None,
             support_min_append is not None,
             support_grand,
             support_grand_bond_ce is not None,
@@ -506,6 +509,11 @@ def _build_support_policy_override(
         updates["grand_bond_ce_effect"] = GrandBondCeEffect(support_grand_bond_ce)
     if support_require_both_grand_ce:
         updates["require_both_normal_and_reward_ce"] = True
+    if support_min_skill is not None:
+        s_vals = tuple(int(tok.strip()) for tok in support_min_skill.split(",") if tok.strip())
+        if len(s_vals) != 3:
+            raise PlanParseError("--support-min-skill must have exactly 3 comma-separated ints")
+        updates["min_skill_levels"] = s_vals
     if support_min_append is not None:
         vals = tuple(int(tok.strip()) for tok in support_min_append.split(",") if tok.strip())
         if len(vals) != 5:
@@ -1079,6 +1087,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--support-require-both-grand-ce",
         action="store_true",
         help="In Grand Battle, require both Normal CE and Reward CE slots to match",
+    )
+    run.add_argument(
+        "--support-min-skill",
+        help="Minimum 3 active skill levels comma-separated, e.g. '10,10,10' or '10,0,10'",
     )
     run.add_argument(
         "--support-min-append",

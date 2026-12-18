@@ -14,10 +14,14 @@ from maa.custom_action import CustomAction
 
 from fgo_maa.domain.support_policy import (
     ScrollbarState,
+    SkillDisplayMode,
     SupportActionKind,
     SupportClass,
     SupportPolicy,
+    SupportScreenSnapshot,
     SupportSelectionStateMachine,
+    matches_support_policy,
+    policy_skill_requirements,
 )
 from fgo_maa.vision.ocr import AppleVisionOcrEngine, OcrEngine
 from fgo_maa.vision.support_scanner import (
@@ -45,6 +49,7 @@ class SupportCoords720p:
         SupportClass.MIX: (700, 128),
     }
 
+    SKILL_DISPLAY_TOGGLE: tuple[int, int] = (847, 130)
     REFRESH_BUTTON: tuple[int, int] = (930, 130)
     REFRESH_CONFIRM_YES: tuple[int, int] = (740, 555)
     SCROLL_SWIPE_START: tuple[int, int] = (510, 580)
@@ -150,8 +155,39 @@ def _policy_needs_ocr(policy: SupportPolicy) -> bool:
         or policy.min_np_level > 1
         or policy.min_class_score > 0
         or policy.min_grand_score > 0
-        or any(level > 0 for level in policy.min_append_levels)
+        or _policy_needs_non_ten_skill_ocr(policy)
     )
+
+
+def _policy_needs_non_ten_skill_ocr(policy: SupportPolicy) -> bool:
+    return any(1 <= level <= 9 for level in policy.min_skill_levels) or any(
+        1 <= level <= 9 for level in policy.min_append_levels
+    )
+
+
+def _merge_skill_snapshots(
+    primary: SupportScreenSnapshot,
+    secondary: SupportScreenSnapshot,
+) -> SupportScreenSnapshot:
+    """Merge Active and Append skill fields from two scans of the same scrolled support page."""
+    if not primary.rows or not secondary.rows:
+        return primary
+    sec_by_idx = {r.row_index: r for r in secondary.rows}
+    merged_rows = []
+    for row in primary.rows:
+        other = sec_by_idx.get(row.row_index)
+        if other is None:
+            merged_rows.append(row)
+            continue
+        updates: dict[str, object] = {}
+        if secondary.skill_display_mode is SkillDisplayMode.APPEND:
+            updates["append_skills_maxed"] = other.append_skills_maxed
+            updates["append_levels"] = other.append_levels
+        elif secondary.skill_display_mode is SkillDisplayMode.ACTIVE:
+            updates["skills_maxed"] = other.skills_maxed
+            updates["skill_levels"] = other.skill_levels
+        merged_rows.append(row.model_copy(update=updates) if updates else row)
+    return primary.model_copy(update={"rows": tuple(merged_rows)})
 
 
 def _screencap_fresh(context: Context):
@@ -197,11 +233,123 @@ class FgoM3SupportSelectAction(CustomAction):
             self._on_stop_reason(reason)
         context.override_next(node_name, ["OuterLoop_Stop"])
 
+    def _scan_frame(
+        self,
+        img,
+        *,
+        enable_ocr: bool,
+        read_skill_levels: bool,
+    ) -> SupportScreenSnapshot:
+        return self._session.scanner.scan(
+            img,
+            servant_templates=self._session.servant_templates,
+            ce_templates=self._session.ce_templates,
+            enable_ocr=enable_ocr,
+            read_skill_levels=read_skill_levels,
+        )
+
+    def _toggle_skill_display_until(
+        self,
+        context: Context,
+        desired: SkillDisplayMode,
+        *,
+        enable_ocr: bool,
+        read_skill_levels: bool,
+    ) -> SupportScreenSnapshot | None:
+        """Click '技能显示切换' (up to 2 times) until the list shows `desired` skill mode."""
+        for _ in range(2):
+            if not _click(
+                context,
+                SupportCoords720p.SKILL_DISPLAY_TOGGLE,
+                max(self._session.action_delay_sec, 0.55),
+                self._session.sleeper,
+            ):
+                return None
+            img = _screencap_fresh(context)
+            if img is None:
+                return None
+            snap = self._scan_frame(
+                img, enable_ocr=enable_ocr, read_skill_levels=read_skill_levels
+            )
+            if snap.skill_display_mode is desired:
+                return snap
+        return None
+
+    def _ensure_skill_visibility(
+        self,
+        context: Context,
+        snapshot: SupportScreenSnapshot,
+        *,
+        enable_ocr: bool,
+        read_skill_levels: bool,
+    ) -> SupportScreenSnapshot:
+        policy = self._session.policy
+        needs_active, needs_append = policy_skill_requirements(policy)
+        if not needs_active and not needs_append:
+            return snapshot
+        cur_mode = snapshot.skill_display_mode
+        if cur_mode is SkillDisplayMode.UNKNOWN:
+            return snapshot
+
+        # Single-mode policy: switch immediately if currently showing the opposite mode.
+        if needs_active and not needs_append:
+            if cur_mode is SkillDisplayMode.APPEND:
+                switched = self._toggle_skill_display_until(
+                    context,
+                    SkillDisplayMode.ACTIVE,
+                    enable_ocr=enable_ocr,
+                    read_skill_levels=read_skill_levels,
+                )
+                return switched if switched is not None else snapshot
+            return snapshot
+        if needs_append and not needs_active:
+            if cur_mode is SkillDisplayMode.ACTIVE:
+                switched = self._toggle_skill_display_until(
+                    context,
+                    SkillDisplayMode.APPEND,
+                    enable_ocr=enable_ocr,
+                    read_skill_levels=read_skill_levels,
+                )
+                return switched if switched is not None else snapshot
+            return snapshot
+
+        # Both Active AND Append required: only toggle to verify the hidden dimension if at least
+        # one row on this page already passes all currently visible filters!
+        if cur_mode is SkillDisplayMode.ACTIVE:
+            relaxed = policy.model_copy(
+                update={
+                    "append_skill_max": (False,) * 5,
+                    "min_append_levels": (0,) * 5,
+                }
+            )
+            other_mode = SkillDisplayMode.APPEND
+        else:
+            relaxed = policy.model_copy(
+                update={
+                    "skill_max": (False, False, False),
+                    "min_skill_levels": (0, 0, 0),
+                }
+            )
+            other_mode = SkillDisplayMode.ACTIVE
+        if not any(matches_support_policy(row, relaxed) for row in snapshot.rows):
+            return snapshot
+        secondary = self._toggle_skill_display_until(
+            context,
+            other_mode,
+            enable_ocr=False,
+            read_skill_levels=read_skill_levels,
+        )
+        if secondary is None:
+            return snapshot
+        return _merge_skill_snapshots(snapshot, secondary)
+
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         self._session.reset_for_new_run(reset_cooldown=False)
         if not self._select_initial_class(context):
             return CustomAction.RunResult(success=False)
 
+        enable_ocr = _policy_needs_ocr(self._session.policy)
+        read_skill_levels = _policy_needs_non_ten_skill_ocr(self._session.policy)
         prev_list_crop: np.ndarray | None = None
         last_was_scroll = False
         for step in range(self._session.max_iterations):
@@ -209,11 +357,10 @@ class FgoM3SupportSelectAction(CustomAction):
             if img is None:
                 return CustomAction.RunResult(success=False)
 
-            snapshot = self._session.scanner.scan(
+            snapshot = self._scan_frame(
                 img,
-                servant_templates=self._session.servant_templates,
-                ce_templates=self._session.ce_templates,
-                enable_ocr=_policy_needs_ocr(self._session.policy),
+                enable_ocr=enable_ocr,
+                read_skill_levels=read_skill_levels,
             )
             cur_list_crop = img[185:690, 60:1180]
             if (
@@ -230,6 +377,13 @@ class FgoM3SupportSelectAction(CustomAction):
             prev_list_crop = cur_list_crop.copy()
             last_was_scroll = False
 
+            snapshot = self._ensure_skill_visibility(
+                context,
+                snapshot,
+                enable_ocr=enable_ocr,
+                read_skill_levels=read_skill_levels,
+            )
+
             now = self._session.clock()
             decision = self._session.state_machine.decide(snapshot, now=now)
             row_brief = [
@@ -237,6 +391,8 @@ class FgoM3SupportSelectAction(CustomAction):
                 + (f"[{r.np_name[:10]}]" if r.np_name else "")
                 + f"(lv={r.servant_level},np={r.np_level},cs={r.class_score}"
                 + (f"/+{r.grand_score}" if r.grand_score is not None else "")
+                + (f",sk={r.skill_levels}" if r.skill_levels is not None else "")
+                + (f",ap={r.append_levels}" if r.append_levels is not None else "")
                 + (
                     f",grand={r.grand_bond_ce_effect.value}"
                     f",nmlb={r.grand_normal_mlb},rmlb={r.grand_reward_mlb}"

@@ -11,6 +11,7 @@ import numpy as np
 from fgo_maa.domain.support_policy import (
     GrandBondCeEffect,
     ScrollbarState,
+    SkillDisplayMode,
     SupportRowCandidate,
     SupportScreenSnapshot,
 )
@@ -41,10 +42,18 @@ class SupportLayout720p:
     FRIEND_ICON_W = 72
     FRIEND_DY_START = 96
     FRIEND_DY_END = 158
+    SKILL_HEADER_X = 824
+    SKILL_HEADER_W = 28
+    SKILL_HEADER_DY_START = 88
+    SKILL_HEADER_DY_END = 112
     SKILL_TEN_XS = (826, 871, 916)
+    APPEND_SLOT_XS = (826, 864, 902, 940, 978)
     SKILL_TEN_W = 35
     SKILL_TEN_DY_START = 128
     SKILL_TEN_DY_END = 158
+    SKILL_ICON_W = 38
+    SKILL_ICON_DY_START = 116
+    SKILL_ICON_DY_END = 154
     SCROLLBAR_X = 1236
     SCROLLBAR_W = 38
     SCROLLBAR_TOP_Y = 172
@@ -256,6 +265,161 @@ def _row_ocr_fields(
     return fields
 
 
+def detect_skill_display_mode(
+    frame_bgr: np.ndarray,
+    anchors: tuple[SupportRowAnchor, ...],
+    boxes: tuple[OcrBox, ...] = (),
+) -> SkillDisplayMode:
+    """Detect if support rows show Active ('持有技能') or Append ('追加技能').
+
+    Calibrated identically across both Grand Battle and Normal Quest 720p CN layouts:
+    the header icon at `(824..852, anchor.y + 88..+112)` is gold/yellow for '持有技能'
+    and cyan/blue for '追加技能'. Falls back to OCR header text when needed.
+    """
+    layout = SupportLayout720p
+    yellow_votes = 0
+    cyan_votes = 0
+    for anchor in anchors:
+        if anchor.y + layout.SKILL_HEADER_DY_END > frame_bgr.shape[0]:
+            continue
+        hdr = _crop(
+            frame_bgr,
+            layout.SKILL_HEADER_X,
+            anchor.y + layout.SKILL_HEADER_DY_START,
+            layout.SKILL_HEADER_W,
+            layout.SKILL_HEADER_DY_END - layout.SKILL_HEADER_DY_START,
+        )
+        if not hdr.size:
+            continue
+        hsv = cv2.cvtColor(hdr, cv2.COLOR_BGR2HSV)
+        yellow_frac = float(
+            (
+                (hsv[:, :, 0] >= 12)
+                & (hsv[:, :, 0] <= 38)
+                & (hsv[:, :, 1] >= 80)
+                & (hsv[:, :, 2] >= 100)
+            ).mean()
+        )
+        cyan_frac = float(
+            (
+                (hsv[:, :, 0] >= 85)
+                & (hsv[:, :, 0] <= 118)
+                & (hsv[:, :, 1] >= 80)
+                & (hsv[:, :, 2] >= 100)
+            ).mean()
+        )
+        if yellow_frac >= 0.08 and yellow_frac > cyan_frac * 2.0:
+            yellow_votes += 1
+        elif cyan_frac >= 0.10 and cyan_frac > yellow_frac * 2.0:
+            cyan_votes += 1
+    if cyan_votes > yellow_votes:
+        return SkillDisplayMode.APPEND
+    if yellow_votes > cyan_votes:
+        return SkillDisplayMode.ACTIVE
+
+    for box in boxes:
+        if 815 <= box.x <= 960:
+            if any(kw in box.text for kw in ("追加", "逭加", "附加")):
+                return SkillDisplayMode.APPEND
+            if any(kw in box.text for kw in ("持有", "特有")):
+                return SkillDisplayMode.ACTIVE
+    return SkillDisplayMode.UNKNOWN
+
+
+def _extract_outline_digit_patch(dig_bgr: np.ndarray) -> np.ndarray | None:
+    """Isolate pure-white skill level digits bordered by their dark outline."""
+    if not dig_bgr.size:
+        return None
+    dhsv = cv2.cvtColor(dig_bgr, cv2.COLOR_BGR2HSV)
+    white = ((dhsv[:, :, 1] <= 85) & (dhsv[:, :, 2] >= 185)).astype(np.uint8)
+    if int(np.count_nonzero(white)) < 6:
+        return None
+    dark = (dhsv[:, :, 2] <= 105).astype(np.uint8)
+    dark_dil = cv2.dilate(dark, np.ones((5, 5), np.uint8), iterations=1)
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(white, connectivity=8)
+    clean = np.zeros_like(white)
+    for ci in range(1, n_cc):
+        _cx, _cy, _cw, ch, area = stats[ci]
+        if area < 6 or ch < 7:
+            continue
+        comp = labels == ci
+        if int(np.count_nonzero(comp & (dark_dil > 0))) >= 4:
+            clean[comp] = 255
+    return clean if int(np.count_nonzero(clean)) >= 6 else None
+
+
+def _batch_read_skill_digits(
+    frame_bgr: np.ndarray,
+    pending_slots: list[tuple[int, int, int, int]],
+    ocr_engine: OcrEngine | None,
+) -> dict[tuple[int, int], int]:
+    """Read non-10 unlocked skill digits in ONE batched OCR call."""
+    if not pending_slots or ocr_engine is None:
+        return {}
+    band_rows: list[np.ndarray] = []
+    band_keys: list[tuple[int, int]] = []
+    for row_i, slot_i, x, anchor_y in pending_slots:
+        # Strictly inset inside the 34x34 skill icon so left/bottom bright row gaps are excluded.
+        dig = _crop(frame_bgr, x + 4, anchor_y + 131, 24, 20)
+        mask = _extract_outline_digit_patch(dig)
+        if mask is None:
+            continue
+        big = cv2.resize(
+            255 - mask,
+            (dig.shape[1] * 3, dig.shape[0] * 3),
+            interpolation=cv2.INTER_CUBIC,
+        )
+        _, big = cv2.threshold(big, 160, 255, cv2.THRESH_BINARY)
+        row_img = np.full((big.shape[0] + 30, big.shape[1] + 220, 3), 255, dtype=np.uint8)
+        cv2.putText(
+            row_img,
+            f"Skill {slot_i + 1}:",
+            (12, 15 + big.shape[0] - 8),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.3,
+            (0, 0, 0),
+            3,
+            cv2.LINE_AA,
+        )
+        row_img[15 : 15 + big.shape[0], 185 : 185 + big.shape[1]] = cv2.cvtColor(
+            big, cv2.COLOR_GRAY2BGR
+        )
+        band_rows.append(row_img)
+        band_keys.append((row_i, slot_i))
+
+    if not band_rows:
+        return {}
+    band_h = band_rows[0].shape[0]
+    batch = np.vstack(band_rows)
+    boxes = ocr_engine.recognize(batch)
+    parsed: dict[tuple[int, int], int] = {}
+    for box in sorted(boxes, key=lambda b: (b.y, b.x)):
+        band_idx = (box.y + box.h // 2) // band_h
+        if not 0 <= band_idx < len(band_keys):
+            continue
+        key = band_keys[band_idx]
+        text = box.text.strip()
+        if box.x < 150:
+            # Handle merged prefix like 'Skill1: 6' or 'Skill4:6'
+            m = re.search(r"Skill\s*[1-5]\s*[:：]\s*(10|[1-9])\b", text, re.IGNORECASE)
+            if m:
+                parsed[key] = int(m[1])
+            continue
+        m = re.search(r"(10|[1-9])", text)
+        if m:
+            parsed[key] = int(m[1])
+    return parsed
+
+
+def _is_skill_slot_locked(frame_bgr: np.ndarray, x: int, anchor_y: int) -> bool:
+    """Return True if a skill slot icon is dimmed/locked (max HSV V < 130 inside icon)."""
+    inner = _crop(frame_bgr, x + 6, anchor_y + 120, 28, 30)
+    if inner.shape[0] < 20 or inner.shape[1] < 20:
+        return False
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+    return float(hsv[:, :, 2].max()) < 130.0
+
+
 def _validate_frame(frame: np.ndarray) -> None:
     if frame.ndim != 3 or frame.shape[2] != 3 or not frame.size:
         raise ValueError("frame must be a nonempty three-channel image")
@@ -424,6 +588,7 @@ class SupportScreenScanner:
         ce_templates: Mapping[str, TemplateWithMask | np.ndarray] | None = None,
         no_supports_found: bool = False,
         enable_ocr: bool = False,
+        read_skill_levels: bool = False,
     ) -> SupportScreenSnapshot:
         _validate_frame(frame_bgr)
         if frame_bgr.shape[0] < 700 or frame_bgr.shape[1] < 1260:
@@ -441,8 +606,64 @@ class SupportScreenScanner:
             if enable_ocr and self.ocr_engine is not None
             else ()
         )
-        candidates = []
+        skill_mode = detect_skill_display_mode(frame_bgr, anchors, boxes)
         layout = SupportLayout720p
+
+        # Pre-scan visible skill slots (3 Active or 5 Append) using locked + skill_ten fast path,
+        # batching any remaining unlocked non-10 slots into at most ONE OCR call across all rows.
+        slot_xs = (
+            layout.APPEND_SLOT_XS
+            if skill_mode is SkillDisplayMode.APPEND
+            else layout.SKILL_TEN_XS
+        )
+        raw_slot_levels: list[list[int | None]] = []
+        raw_slot_maxed: list[list[bool]] = []
+        pending_ocr_slots: list[tuple[int, int, int, int]] = []
+        for row_i, anchor in enumerate(anchors):
+            row_lvls: list[int | None] = []
+            row_maxed: list[bool] = []
+            row_in_bounds = anchor.y + layout.SKILL_ICON_DY_END <= frame_bgr.shape[0]
+            for slot_i, sx in enumerate(slot_xs):
+                if not row_in_bounds:
+                    row_lvls.append(None)
+                    row_maxed.append(False)
+                    continue
+                ten_hit = (
+                    self.skill_ten_template is not None
+                    and match_template_score(
+                        _crop(
+                            frame_bgr,
+                            max(0, sx - 2),
+                            anchor.y + layout.SKILL_TEN_DY_START - 2,
+                            layout.SKILL_TEN_W + 5,
+                            layout.SKILL_TEN_DY_END - layout.SKILL_TEN_DY_START + 2,
+                        ),
+                        self.skill_ten_template,
+                    )
+                    >= self.skill_ten_threshold
+                )
+                if ten_hit:
+                    row_lvls.append(10)
+                    row_maxed.append(True)
+                elif _is_skill_slot_locked(frame_bgr, sx, anchor.y):
+                    row_lvls.append(0)
+                    row_maxed.append(False)
+                else:
+                    row_lvls.append(None)
+                    row_maxed.append(False)
+                    if read_skill_levels and self.ocr_engine is not None:
+                        pending_ocr_slots.append((row_i, slot_i, sx, anchor.y))
+            raw_slot_levels.append(row_lvls)
+            raw_slot_maxed.append(row_maxed)
+
+        if pending_ocr_slots:
+            ocr_digits = _batch_read_skill_digits(frame_bgr, pending_ocr_slots, self.ocr_engine)
+            for (row_i, slot_i), lvl in ocr_digits.items():
+                raw_slot_levels[row_i][slot_i] = lvl
+                if lvl >= 10:
+                    raw_slot_maxed[row_i][slot_i] = True
+
+        candidates = []
         for index, anchor in enumerate(anchors):
 
             def region(x, w, start, end, *, anchor_y=anchor.y):
@@ -521,6 +742,21 @@ class SupportScreenScanner:
                 if effect is not None:
                     bond_effect = effect
 
+            slot_lvls_i = raw_slot_levels[index]
+            slot_maxed_i = tuple(raw_slot_maxed[index])
+            skill_kwargs: dict[str, object] = {}
+            if skill_mode is SkillDisplayMode.APPEND:
+                # Preserve any OCR fields, then override append fields with calibrated 5-slot scan.
+                skill_kwargs["skills_maxed"] = (False, False, False)
+                skill_kwargs["append_skills_maxed"] = slot_maxed_i
+                if any(v is not None for v in slot_lvls_i):
+                    skill_kwargs["append_levels"] = tuple(v or 0 for v in slot_lvls_i)
+            else:
+                skill_kwargs["skills_maxed"] = slot_maxed_i
+                if any(v is not None for v in slot_lvls_i):
+                    skill_kwargs["skill_levels"] = tuple(v or 0 for v in slot_lvls_i)
+
+            merged_fields = {**ocr_fields, **skill_kwargs}
             candidates.append(
                 SupportRowCandidate(
                     row_index=index,
@@ -555,7 +791,6 @@ class SupportScreenScanner:
                         self.mlb_template,
                         threshold=self.mlb_threshold,
                     )[0],
-                    **ocr_fields,
                     is_friend=detected(
                         self.friend_template,
                         self.friend_threshold,
@@ -564,19 +799,12 @@ class SupportScreenScanner:
                         layout.FRIEND_DY_START,
                         layout.FRIEND_DY_END,
                     ),
-                    skills_maxed=tuple(
-                        detected(
-                            self.skill_ten_template,
-                            self.skill_ten_threshold,
-                            x,
-                            layout.SKILL_TEN_W,
-                            layout.SKILL_TEN_DY_START,
-                            layout.SKILL_TEN_DY_END,
-                        )
-                        for x in layout.SKILL_TEN_XS
-                    ),
+                    **merged_fields,
                 )
             )
         return SupportScreenSnapshot(
-            rows=tuple(candidates), scrollbar=scrollbar, no_supports_found=no_supports_found
+            rows=tuple(candidates),
+            scrollbar=scrollbar,
+            no_supports_found=no_supports_found,
+            skill_display_mode=skill_mode,
         )

@@ -1,6 +1,6 @@
 # fgo-maa
 
-- **状态**：active（M0 ~ M4.6 及冠位战助战/编队与多形态筛选实机验证完成，624 项单测全绿；剩余待补 `REQ-11/13` 或直接对齐启动 M5 本地 Web 控制台）
+- **状态**：active（M0 ~ M4.6 及冠位战/普通本主被动技能切换与多形态筛选全部完成，627 项单测全绿；剩余仅 `REQ-13` 跨日替/闪退保底停机，随后对齐启动 M5 本地 Web 控制台）
 - **目标**：基于 MaaFramework 面向 Apple Silicon Mac (`macOS 27.3`) + PlayCover 国服 FGO，原生重构 FGA 核心逻辑，构建支持双层扩展与本地 Web 控制台的 FGO 自动化工具，并实践规范驱动的 Antigravity + Codex 多 Agent 联合开发。
 
 ## 主控 Agent（Antigravity）工作准则（本子项目全局硬规则）
@@ -37,8 +37,8 @@
 - [x] **Milestone 3 完成（多 Agent 协同再捷）**：Codex（`gpt-6-astra medium`）完成 `M3-01`（助战策略状态机 + 720p 行扫描器）与 `M3-02`（进阶出卡：从者优先/色链/Mighty/EX 链/尾卡重排/洗牌 + 动态从者追踪与减员坐标偏移）；主控完成 720p 实机模板标定（含 BGRA 透明掩码满破星标与 10 级技能）、审阅加固合入、`agent/support_actions.py`、`battle_actions.py` / `runner.py` / `fga_importer.py` / CLI 全链路集成（321 项测试全绿）
 - [x] **Milestone 4 完成（扩展生态与效率工具）**：Codex（`gpt-6-astra medium`）并行完成 `M4-01`（`hooks/` 生命周期事件总线 + 线程安全 SQLite `TelemetryStore` + JSONL 导出）与 `M4-02`（`chaldea_importer.py` + `tasks/` 注册表与抽箱/礼物盒 OCR 筛选/普通+附加技能升级/每日队列 4 套状态机）；主控完成实机星见茶壶模板（`teapot_off.png`）与 `TeapotHook`（含配额用尽自动关回）、Runner 事件总线整合与 `stats`/`task` CLI（484 项测试全绿）
 - [x] **Milestone 4.5 完成（BBchannel 对标核心增强）**：Codex（`gpt-6-astra medium`）并行完成 `M4.5-01`（发牌条件技能 + 逐槽多档/暴击选卡 + 补刀策略 + 令咒回血 + 助战宝具/附加技能/冠位双礼装筛选）与 `M4.5-02`（可控吃苹果顺延/圣晶石安全锁 + 满羁绊/掉落达标停机/防卡死留证 + 从者/御主别名元数据检索）；主控完成 720p `bond_max` / `refill` 实机模板裁剪、`agent/refill_actions.py`、`battle_actions.py` / `runner.py` / `cli.py`（`--refill`/`--stop-on-max-bond`/`--drop-stop`/`lookup`）全链路集成（566 项测试全绿）
-- [x] **Milestone 4.6 + 冠位战专项完成（实机回归全通）**：修复 `BUG-01~08` 并落地 `REQ-01~10` & `REQ-12`——原生 Apple Vision 离线 OCR、Chaldea Laplace 分享链接直导、纯 OCR 助战筛选（290px 滑距、移除 `fallback=first`、同模组异名灵基自动展开、从者名+宝具名多形态筛选、冠位战 3 礼装槽+双星盘 `+62/+16` + 羁绊礼装 `NP50%/默认` 识别与 `no_more_grand` 提前刷新）、冠位编队页双开关弹窗验证、满 9 绊停机、首通退回与续刷「上次执行」、全外循环看门狗、战斗菜单自动关「技能使用确认」（624 项测试全绿）
-- [ ] 待与用户确认下一步：优先补强 `REQ-11/13`（助战技能切换/跨日替异常保底），或直接对齐并启动 **Milestone 5（本地 Web 控制台，含 `REQ-12B` 多模组形态选择与 `REQ-14/15` 从者仓库/羁绊最大化配队）**
+- [x] **Milestone 4.6 + 冠位战/主被动技能专项完成**：修复 `BUG-01~08` 并落地 `REQ-01~12`——原生 Apple Vision 离线 OCR、Chaldea Laplace 分享链接直导、纯 OCR 助战筛选（290px 滑距、移除 `fallback=first`、同模组异名灵基自动展开、从者名+宝具名多形态筛选、冠位战 3 礼装槽+双星盘 `+62/+16` + 羁绊礼装 `NP50%/默认` 识别与 `no_more_grand` 提前刷新、冠位/普通双场景「技能显示切换」主被动 3+5 技能逐槽 0~10 级读取与懒切换合并）、冠位编队页双开关弹窗验证、满 9 绊停机、首通退回与续刷「上次执行」、全外循环看门狗、战斗菜单自动关「技能使用确认」（627 项测试全绿）
+- [ ] 待与用户确认下一步：先补 `REQ-13`（跨日替/登录友情点/闪退保底停机），或直接对齐并启动 **Milestone 5（本地 Web 控制台，含 `REQ-12B` 多模组形态选择与 `REQ-14/15` 从者仓库/羁绊最大化配队）**
 
 ## 延伸记录（按需查阅）
 - `notes/handoff.md`：**跨会话无缝交接快照**（M4.6 实机验收后完整基线、本机环境备忘、Codex 派单配方与下阶段接续入口）

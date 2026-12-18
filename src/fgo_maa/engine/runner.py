@@ -488,6 +488,9 @@ def _needs_smart_support(policy: SupportPolicy | None) -> bool:
         or policy.min_servant_level > 1
         or policy.min_np_level > 1
         or policy.grand_servant
+        or any(policy.skill_max)
+        or any(level > 0 for level in policy.min_skill_levels)
+        or any(policy.append_skill_max)
         or any(level > 0 for level in policy.min_append_levels)
     )
 
