@@ -99,6 +99,15 @@ class BattleCoords720p:
         2: (385, 45),
         3: (625, 45),
     }
+    # 6-enemy wave layout on 1280x720 (front row 1-3, back row 4-6).
+    ENEMY_TARGETS_6: dict[int, tuple[int, int]] = {
+        1: (155, 118),
+        2: (395, 118),
+        3: (635, 118),
+        4: (155, 48),
+        5: (395, 48),
+        6: (635, 48),
+    }
 
     NP_CARDS: dict[int, tuple[int, int]] = {
         1: (410, 205),
@@ -446,7 +455,12 @@ class FgoM2BattleTurnAction(CustomAction):
 
     def _execute_action(self, context: Context, action) -> AttackAction | None:
         if isinstance(action, TargetEnemyAction):
-            self._tap(context, BattleCoords720p.ENEMY_TARGETS[action.enemy])
+            coords = (
+                BattleCoords720p.ENEMY_TARGETS_6
+                if (action.six_enemy_layout or action.enemy > 3)
+                else BattleCoords720p.ENEMY_TARGETS
+            )
+            self._tap(context, coords[action.enemy])
             return None
 
         if isinstance(action, ServantSkillAction):

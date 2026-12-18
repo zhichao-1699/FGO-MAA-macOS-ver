@@ -101,7 +101,11 @@ def test_skill_targets(target):
             {"front": 1, "back": 3},
             {"kind": "order_change", "starting": 1, "sub": 3},
         ),
-        (("target_enemy", "enemy", "T"), {"target": 2}, {"kind": "target_enemy", "enemy": 2}),
+        (
+            ("target_enemy", "enemy", "T"),
+            {"target": 2},
+            {"kind": "target_enemy", "enemy": 2, "six_enemy_layout": False},
+        ),
         (
             ("command_spell", "CS"),
             {"target": "right"},

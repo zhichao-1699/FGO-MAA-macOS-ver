@@ -127,7 +127,8 @@ class OrderChangeAction(_FrozenModel):
 
 class TargetEnemyAction(_FrozenModel):
     kind: Literal["target_enemy"] = "target_enemy"
-    enemy: int = Field(ge=1, le=3)
+    enemy: int = Field(ge=1, le=6)
+    six_enemy_layout: bool = False
 
 
 class AttackAction(_FrozenModel):
@@ -232,6 +233,7 @@ class CardSlotRule(_FrozenModel):
     card_patterns: tuple[str, ...] = ()
     crit_threshold: int = Field(default=0, ge=0, le=100)
     crit_op: CritCompareOp = CritCompareOp.GE
+    command_codes: tuple[str, ...] = ()
 
     @field_validator("card_patterns")
     @classmethod

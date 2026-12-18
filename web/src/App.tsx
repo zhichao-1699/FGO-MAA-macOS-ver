@@ -25,6 +25,7 @@ import {
   createDefaultPreset,
   normalizePreset,
   type AnomalyFileInfo,
+  type CommandCodeCatalogItem,
   type DeviceStatus,
   type MasterEquipCatalogItem,
   type PresetConfig,
@@ -72,6 +73,7 @@ export default function App() {
   const [presets, setPresets] = useState<PresetConfig[]>([]);
   const [activePreset, setActivePreset] = useState<PresetConfig>(createDefaultPreset);
   const [masterEquips, setMasterEquips] = useState<MasterEquipCatalogItem[]>([]);
+  const [commandCodes, setCommandCodes] = useState<CommandCodeCatalogItem[]>([]);
   const [run, setRun] = useState<RunStateSnapshot>(EMPTY_RUN);
   const [device, setDevice] = useState<DeviceStatus>(EMPTY_DEVICE);
   const [sessions, setSessions] = useState<SessionRecord[]>([]);
@@ -94,14 +96,16 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [status, presetList, sessionList, taskList, anomalyList, equips] = await Promise.all([
-        api.getStatus(),
-        api.listPresets(),
-        api.listSessions(20),
-        api.listTasks(),
-        api.listAnomalies(),
-        api.listMasterEquips(),
-      ]);
+      const [status, presetList, sessionList, taskList, anomalyList, equips, ccs] =
+        await Promise.all([
+          api.getStatus(),
+          api.listPresets(),
+          api.listSessions(20),
+          api.listTasks(),
+          api.listAnomalies(),
+          api.listMasterEquips(),
+          api.listCommandCodes('', 250),
+        ]);
       setRun(status.run);
       setDevice(status.device);
       const normalizedPresets = presetList.map(normalizePreset);
@@ -110,6 +114,7 @@ export default function App() {
       setTasks(taskList);
       setAnomalies(anomalyList);
       setMasterEquips(equips);
+      setCommandCodes(ccs);
       if (normalizedPresets.length > 0) {
         setActivePreset((prev) => (prev.updated_at ? prev : normalizedPresets[0]));
       }
@@ -349,6 +354,7 @@ export default function App() {
                 run={run}
                 events={events}
                 masterEquips={masterEquips}
+                commandCodes={commandCodes}
                 onChange={setActivePreset}
                 onStart={handleStartRun}
                 onStop={handleStopRun}

@@ -193,7 +193,7 @@ def test_invalid_priority(raw: object) -> None:
         {"kind": "master_skill", "skill": 0},
         {"kind": "order_change", "starting": 4, "sub": 1},
         {"kind": "order_change", "starting": 1, "sub": 0},
-        {"kind": "target_enemy", "enemy": 4},
+        {"kind": "target_enemy", "enemy": 7},
         {"kind": "attack", "nps": [0]},
         {"kind": "attack", "nps": [4]},
         {"kind": "attack", "cards_before_np": -1},

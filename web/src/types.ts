@@ -61,12 +61,32 @@ export interface TeamSlotConfig {
   servant_class: string;
   rarity: number;
   np_color?: string | null;
+  avatar_url?: string;
   is_support: boolean;
   is_grand: boolean;
   ce_name: string;
   bond_ce_name: string;
+  grand_bond_ce_effect: GrandBondCeEffect;
   reward_ce_name: string;
   ce_cost: number;
+}
+
+export interface CardSlotRule {
+  rule_type: 'np' | 'card' | 'any';
+  np_slots: number[];
+  card_patterns: string[];
+  crit_threshold: number;
+  crit_op: 'ge' | 'le';
+  command_codes: string[];
+}
+
+export interface CardStrategy {
+  name: string;
+  slot1: CardSlotRule;
+  slot2: CardSlotRule;
+  slot3: CardSlotRule;
+  color_first: boolean;
+  breakpoints: [boolean, boolean];
 }
 
 export interface BattleAction {
@@ -83,6 +103,7 @@ export interface BattleAction {
   targets?: string[];
   target?: string | null;
   enemy?: number;
+  six_enemy_layout?: boolean;
   nps?: number[];
   cards_before_np?: number;
   starting?: number;
@@ -93,11 +114,13 @@ export interface BattleAction {
 
 export interface TurnPlan {
   actions: BattleAction[];
+  card_strategies?: CardStrategy[];
   card_priority?: Record<string, unknown> | null;
 }
 
 export interface WavePlan {
   turns: TurnPlan[];
+  extra_card_strategies?: CardStrategy[];
 }
 
 export interface BattlePlan {
@@ -223,8 +246,10 @@ export interface ServantCatalogItem {
   servant_class: string;
   rarity: number;
   np_color: string | null;
+  avatar_url: string;
   aliases: string[];
   skill_names: string[];
+  skill_icons: string[];
   skill_target_kinds: string[];
   forms: ServantFormInfo[];
   has_distinct_kits: boolean;
@@ -233,8 +258,17 @@ export interface ServantCatalogItem {
 export interface MasterEquipCatalogItem {
   sn: string;
   name: string;
+  icon_url: string;
   skill_names: string[];
+  skill_icons: string[];
   skill_target_kinds: string[];
+}
+
+export interface CommandCodeCatalogItem {
+  id: string;
+  name: string;
+  rarity: number;
+  icon_url: string;
 }
 
 export interface OwnedServantRecord {
@@ -272,11 +306,14 @@ export interface BondCeCatalogItem {
   id: string;
   name: string;
   cost: number;
+  atlas_id: number;
+  icon_url: string;
   bonus_percent: number;
   bonus_flat: number;
   non_mlb_percent: number;
   non_mlb_flat: number;
   required_traits: string[];
+  required_all_traits: string[];
   required_classes: string[];
   self_only: boolean;
   note: string;
@@ -358,6 +395,83 @@ export interface AnomalyFileInfo {
   url: string;
 }
 
+/** Real CN FGO Bond CEs grouped for always-visible <select> menus. */
+export const REWARD_CE_GROUPS: { group: string; options: { value: string; label: string }[] }[] = [
+  {
+    group: '通用',
+    options: [{ value: '', label: '任意礼装' }],
+  },
+  {
+    group: '20% 特性/职阶羁绊加成（国服实装）',
+    options: [
+      { value: '来自ＮＦＦ的爱', label: '来自ＮＦＦ的爱（兽科 +20%）' },
+      { value: '迦勒底之晨', label: '迦勒底之晨（活在当下的人类 +20%）' },
+      { value: '检查报告', label: '检查报告（秩序且善 +20%）' },
+      { value: '手稿之翼', label: '手稿之翼（Caster +20%）' },
+      { value: '秘密任务', label: '秘密任务（Rider +20%）' },
+      { value: '至诚的一针', label: '至诚的一针（拥有灵衣 +20%）' },
+      { value: '献给幸福的新娘', label: '献给幸福的新娘（秩序女性 +20%）' },
+      { value: '异星之神', label: '异星之神（星之力或恶 +20%）' },
+      { value: '迦勒底之人', label: '迦勒底之人（混沌且七骑士 +20%）' },
+    ],
+  },
+  {
+    group: '10% / 5% / +50 通用羁绊加成',
+    options: [
+      { value: '迦勒底午餐时光', label: '迦勒底午餐时光（全队 +10%）' },
+      { value: '迦勒底午茶时光', label: '迦勒底午茶时光（自+5% / 助战+15%）' },
+      { value: '名侦探芙尔摩斯', label: '名侦探芙尔摩斯（羁绊+5% & QP+5%）' },
+      { value: '迦勒底晚餐时光', label: '迦勒底晚餐时光（羁绊+5% & 御主经验+5%）' },
+      { value: '格兰·卡瓦洛', label: '格兰·卡瓦洛（羁绊+5% & 礼装经验+5%）' },
+      { value: '无雪之夜过后', label: '无雪之夜过后（羁绊+5% & 友情+25）' },
+      { value: '英灵肖像', label: '英灵肖像（Cost 5 固定 +50）' },
+    ],
+  },
+  {
+    group: '2.5% / 2% 复合羁绊加成',
+    options: [
+      { value: '狼的故事', label: '狼的故事（羁绊+2.5% & QP+2.5%）' },
+      { value: '迎向碧空', label: '迎向碧空（羁绊+2.5% & 御主经验+2.5%）' },
+      { value: '梦想衣橱', label: '梦想衣橱（羁绊+2.5% & 礼装经验+2.5%）' },
+      { value: '英灵极点', label: '英灵极点（Cost 9 全队 +2%）' },
+    ],
+  },
+];
+
+/** Normal CE / Regular servant CE menu: Black Grail + all real Bond CEs. */
+export const NORMAL_CE_GROUPS: { group: string; options: { value: string; label: string }[] }[] = [
+  {
+    group: '常规 / 战斗礼装',
+    options: [
+      { value: '', label: '任意礼装' },
+      { value: '黑之圣杯', label: '黑之圣杯（Cost 12）' },
+    ],
+  },
+  ...REWARD_CE_GROUPS.slice(1),
+];
+
+export function createEmptyCardSlotRule(): CardSlotRule {
+  return {
+    rule_type: 'any',
+    np_slots: [],
+    card_patterns: [],
+    crit_threshold: 0,
+    crit_op: 'ge',
+    command_codes: [],
+  };
+}
+
+export function createEmptyCardStrategy(index = 1): CardStrategy {
+  return {
+    name: `出卡策略 ${index}`,
+    slot1: createEmptyCardSlotRule(),
+    slot2: createEmptyCardSlotRule(),
+    slot3: createEmptyCardSlotRule(),
+    color_first: true,
+    breakpoints: [false, false],
+  };
+}
+
 export function createEmptyTeamSlots(): TeamSlotConfig[] {
   return [
     {
@@ -367,10 +481,12 @@ export function createEmptyTeamSlots(): TeamSlotConfig[] {
       servant_class: 'Berserker',
       rarity: 5,
       np_color: 'buster',
+      avatar_url: 'https://static.atlasacademy.io/CN/Faces/f_7040000.png',
       is_support: false,
       is_grand: false,
       ce_name: '黑之圣杯',
       bond_ce_name: '',
+      grand_bond_ce_effect: 'ignore',
       reward_ce_name: '',
       ce_cost: 12,
     },
@@ -381,10 +497,12 @@ export function createEmptyTeamSlots(): TeamSlotConfig[] {
       servant_class: 'MoonCancer',
       rarity: 5,
       np_color: 'buster',
+      avatar_url: 'https://static.atlasacademy.io/CN/Faces/f_23005000.png',
       is_support: true,
       is_grand: false,
-      ce_name: '迦勒底下午茶时光',
+      ce_name: '迦勒底午茶时光',
       bond_ce_name: '',
+      grand_bond_ce_effect: 'ignore',
       reward_ce_name: '',
       ce_cost: 0,
     },
@@ -395,10 +513,12 @@ export function createEmptyTeamSlots(): TeamSlotConfig[] {
       servant_class: 'Pretender',
       rarity: 5,
       np_color: 'buster',
+      avatar_url: 'https://static.atlasacademy.io/CN/Faces/f_28001000.png',
       is_support: false,
       is_grand: false,
       ce_name: '迦勒底午餐时光',
       bond_ce_name: '',
+      grand_bond_ce_effect: 'ignore',
       reward_ce_name: '',
       ce_cost: 12,
     },
@@ -409,10 +529,12 @@ export function createEmptyTeamSlots(): TeamSlotConfig[] {
       servant_class: '',
       rarity: 5,
       np_color: null,
+      avatar_url: '',
       is_support: false,
       is_grand: false,
       ce_name: '',
       bond_ce_name: '',
+      grand_bond_ce_effect: 'ignore',
       reward_ce_name: '',
       ce_cost: 0,
     },
@@ -423,10 +545,12 @@ export function createEmptyTeamSlots(): TeamSlotConfig[] {
       servant_class: '',
       rarity: 5,
       np_color: null,
+      avatar_url: '',
       is_support: false,
       is_grand: false,
       ce_name: '',
       bond_ce_name: '',
+      grand_bond_ce_effect: 'ignore',
       reward_ce_name: '',
       ce_cost: 0,
     },
@@ -437,10 +561,12 @@ export function createEmptyTeamSlots(): TeamSlotConfig[] {
       servant_class: '',
       rarity: 5,
       np_color: null,
+      avatar_url: '',
       is_support: false,
       is_grand: false,
       ce_name: '',
       bond_ce_name: '',
+      grand_bond_ce_effect: 'ignore',
       reward_ce_name: '',
       ce_cost: 0,
     },
@@ -460,6 +586,7 @@ export function createDefaultBattlePlan(): BattlePlan {
               { kind: 'servant_skill', servant: 3, skill: 2, targets: ['servant_2'] },
               { kind: 'attack', nps: [2], cards_before_np: 0 },
             ],
+            card_strategies: [],
           },
         ],
       },
@@ -471,6 +598,7 @@ export function createDefaultBattlePlan(): BattlePlan {
               { kind: 'servant_skill', servant: 2, skill: 3, targets: [] },
               { kind: 'attack', nps: [2], cards_before_np: 0 },
             ],
+            card_strategies: [],
           },
         ],
       },
@@ -482,6 +610,7 @@ export function createDefaultBattlePlan(): BattlePlan {
               { kind: 'servant_skill', servant: 3, skill: 3, targets: ['servant_1'] },
               { kind: 'attack', nps: [1], cards_before_np: 0 },
             ],
+            card_strategies: [],
           },
         ],
       },
@@ -493,7 +622,7 @@ export function createDefaultPreset(): PresetConfig {
   return {
     id: 'default-3t',
     name: '摩根+公主+奥伯龙 3T',
-    description: '标准 3T 速刷配置（支持可视化编排或从剧本工坊一键导入）',
+    description: '标准 3T 速刷配置',
     battle_mode: 'normal',
     grand_class: '',
     master_equip_name: '决战用迦勒底制服',
@@ -560,25 +689,37 @@ export function createDefaultPreset(): PresetConfig {
 export function normalizePreset(preset: PresetConfig): PresetConfig {
   const slots =
     preset.team_slots && preset.team_slots.length === 6
-      ? preset.team_slots
+      ? preset.team_slots.map((s, i) => ({
+          ...s,
+          slot: i + 1,
+          avatar_url: s.avatar_url ?? '',
+          grand_bond_ce_effect: s.grand_bond_ce_effect ?? 'ignore',
+        }))
       : Array.from({ length: 6 }, (_, i) => {
           const existing = preset.team_slots?.find((s) => s.slot === i + 1);
-          return (
-            existing ?? {
-              slot: i + 1,
-              sn: '',
-              name: '',
-              servant_class: '',
-              rarity: 5,
-              np_color: null,
-              is_support: i === 1 && !(preset.team_slots ?? []).some((s) => s.is_support),
-              is_grand: false,
-              ce_name: '',
-              bond_ce_name: '',
-              reward_ce_name: '',
-              ce_cost: 0,
-            }
-          );
+          return existing
+            ? {
+                ...existing,
+                slot: i + 1,
+                avatar_url: existing.avatar_url ?? '',
+                grand_bond_ce_effect: existing.grand_bond_ce_effect ?? 'ignore',
+              }
+            : {
+                slot: i + 1,
+                sn: '',
+                name: '',
+                servant_class: '',
+                rarity: 5,
+                np_color: null,
+                avatar_url: '',
+                is_support: i === 1 && !(preset.team_slots ?? []).some((s) => s.is_support),
+                is_grand: false,
+                ce_name: '',
+                bond_ce_name: '',
+                grand_bond_ce_effect: 'ignore' as GrandBondCeEffect,
+                reward_ce_name: '',
+                ce_cost: 0,
+              };
         });
   return {
     ...preset,

@@ -20,10 +20,12 @@ class TeamSlotConfig(BaseModel):
     servant_class: str = ""
     rarity: int = Field(default=5, ge=0, le=5)
     np_color: str | None = None
+    avatar_url: str = ""
     is_support: bool = False
     is_grand: bool = False
     ce_name: str = ""
     bond_ce_name: str = ""
+    grand_bond_ce_effect: Literal["ignore", "np_50", "default"] = "ignore"
     reward_ce_name: str = ""
     ce_cost: int = Field(default=0, ge=0, le=20)
 
@@ -93,8 +95,17 @@ class PlanImportResponse(BaseModel):
 class MasterEquipCatalogItem(BaseModel):
     sn: str
     name: str
+    icon_url: str = ""
     skill_names: list[str] = Field(default_factory=list)
+    skill_icons: list[str] = Field(default_factory=list)
     skill_target_kinds: list[str] = Field(default_factory=list)
+
+
+class CommandCodeCatalogItem(BaseModel):
+    id: str
+    name: str
+    rarity: int = 3
+    icon_url: str = ""
 
 
 class ChaldeaRosterImportRequest(BaseModel):
@@ -106,11 +117,14 @@ class BondCeCatalogItem(BaseModel):
     id: str
     name: str
     cost: int
+    atlas_id: int = 0
+    icon_url: str = ""
     bonus_percent: float = 0.0
     bonus_flat: int = 0
     non_mlb_percent: float = 0.0
     non_mlb_flat: int = 0
     required_traits: list[str] = Field(default_factory=list)
+    required_all_traits: list[str] = Field(default_factory=list)
     required_classes: list[str] = Field(default_factory=list)
     self_only: bool = False
     note: str = ""
@@ -139,8 +153,10 @@ class ServantCatalogItem(BaseModel):
     servant_class: str
     rarity: int
     np_color: str | None = None
+    avatar_url: str = ""
     aliases: list[str] = Field(default_factory=list)
     skill_names: list[str] = Field(default_factory=list)
+    skill_icons: list[str] = Field(default_factory=list)
     skill_target_kinds: list[str] = Field(default_factory=list)
     forms: list[ServantFormInfo] = Field(default_factory=list)
     has_distinct_kits: bool = False

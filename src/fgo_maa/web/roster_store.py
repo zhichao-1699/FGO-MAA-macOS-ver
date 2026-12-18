@@ -190,6 +190,43 @@ class RosterStore:
             return self._db.execute("SELECT COUNT(*) FROM atlas_meta").fetchone()[0]
 
 
+def _extract_skill_info(
+    skills_raw: Sequence[Mapping[str, Any]],
+) -> tuple[list[str], list[str], list[str]]:
+    """Pick the highest-priority (latest rank-up) entry for each active skill slot 1..3."""
+    by_num: dict[int, Mapping[str, Any]] = {}
+    for sk in skills_raw:
+        num = sk.get("num")
+        if num in (1, 2, 3):
+            prev = by_num.get(num)
+            if prev is None or int(sk.get("priority", 0)) >= int(prev.get("priority", 0)):
+                by_num[num] = sk
+    names: list[str] = []
+    icons: list[str] = []
+    kinds: list[str] = []
+    for num in (1, 2, 3):
+        sk = by_num.get(num)
+        if not sk:
+            names.append(f"技能 {num}")
+            icons.append("")
+            kinds.append("self_or_party")
+            continue
+        names.append(str(sk.get("name", f"技能 {num}")))
+        icons.append(str(sk.get("icon", "")))
+        target_types = {
+            str(fn.get("funcTargetType", ""))
+            for fn in (sk.get("functions") or ())
+            if isinstance(fn, Mapping)
+        }
+        if "ptselectOneSub" in target_types:
+            kinds.append("order_change")
+        elif "ptOne" in target_types or "ptOneOther" in target_types:
+            kinds.append("single_ally")
+        else:
+            kinds.append("self_or_party")
+    return names, icons, kinds
+
+
 def parse_atlas_nice_servants(raw_list: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     result = {}
     for item in raw_list:
@@ -200,6 +237,7 @@ def parse_atlas_nice_servants(raw_list: Sequence[Mapping[str, Any]]) -> dict[str
             continue
         sn = str(item["id"])
         faces = item.get("extraAssets", {}).get("faces", {}).get("ascension", {})
+        skill_names, skill_icons, skill_kinds = _extract_skill_info(item.get("skills") or ())
         result[sn] = {
             "name": str(item.get("name", "")),
             "cost": int(item.get("cost", default_servant_cost(int(item.get("rarity", 5)), sn))),
@@ -207,8 +245,67 @@ def parse_atlas_nice_servants(raw_list: Sequence[Mapping[str, Any]]) -> dict[str
                 normalize_atlas_traits(item.get("traits", ()), str(item.get("attribute", "")))
             ),
             "avatar_url": str(faces.get("1") or next(iter(faces.values()), "")),
+            "skill_names": skill_names,
+            "skill_icons": skill_icons,
+            "skill_target_kinds": skill_kinds,
         }
     return result
+
+
+def parse_atlas_mystic_codes(raw_list: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for mc in raw_list:
+        if mc.get("id") is None:
+            continue
+        skills = mc.get("skills") or ()
+        skill_names: list[str] = []
+        skill_icons: list[str] = []
+        skill_kinds: list[str] = []
+        for sk in skills[:3]:
+            skill_names.append(str(sk.get("name", "")))
+            skill_icons.append(str(sk.get("icon", "")))
+            ttypes = {
+                str(fn.get("funcTargetType", ""))
+                for fn in (sk.get("functions") or ())
+                if isinstance(fn, Mapping)
+            }
+            if "ptselectOneSub" in ttypes:
+                skill_kinds.append("order_change")
+            elif "ptOne" in ttypes or "ptOneOther" in ttypes:
+                skill_kinds.append("single_ally")
+            else:
+                skill_kinds.append("self_or_party")
+        faces = mc.get("extraAssets", {}).get("item", {})
+        icon_url = str(faces.get("male") or faces.get("female") or "")
+        items.append(
+            {
+                "sn": str(mc["id"]),
+                "name": str(mc.get("name", "")),
+                "icon_url": icon_url,
+                "skill_names": skill_names,
+                "skill_icons": skill_icons,
+                "skill_target_kinds": skill_kinds,
+            }
+        )
+    return items
+
+
+def parse_atlas_command_codes(raw_list: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for cc in raw_list:
+        if cc.get("id") is None:
+            continue
+        faces = cc.get("extraAssets", {}).get("faces", {}).get("cc", {})
+        icon_url = str(faces.get(str(cc["id"])) or next(iter(faces.values()), ""))
+        items.append(
+            {
+                "id": str(cc["id"]),
+                "name": str(cc.get("name", "")),
+                "rarity": int(cc.get("rarity", 3)),
+                "icon_url": icon_url,
+            }
+        )
+    return items
 
 
 def sync_atlas_cn_metadata(

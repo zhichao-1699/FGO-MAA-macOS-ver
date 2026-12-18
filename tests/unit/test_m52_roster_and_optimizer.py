@@ -299,10 +299,10 @@ def test_normal_locked_and_max_bond():
 
 def test_trait_synergy_and_support_filter():
     servants = [record(str(i), traits=("善", "秩序")) for i in range(5)]
-    ces = [OwnedBondCe(ce_id="lunchtime"), OwnedBondCe(ce_id="trait_good")]
+    ces = [OwnedBondCe(ce_id="lunchtime"), OwnedBondCe(ce_id="inspection_report")]
     result = optimize_bond_teams(servants, ces, request(max_cost=27))[0]
-    assert [ce for s in result.slots for ce in s.assigned_ce_ids] == ["trait_good"]
-    assert all(s.bonus_percent == 20 and s.matched_traits == ("善",) for s in result.slots)
+    assert [ce for s in result.slots for ce in s.assigned_ce_ids] == ["inspection_report"]
+    assert all(s.bonus_percent == 20 and s.matched_traits == ("善", "秩序") for s in result.slots)
     filtered = optimize_bond_teams(
         [record("1", traits=("善",)), record("2")],
         [],

@@ -421,9 +421,9 @@ export function SupportBuilderTab({ preset, onChange }: Props) {
                 <div className="mt-1.5 grid grid-cols-3 gap-1.5">
                   {(
                     [
-                      ['ignore', '不限'],
-                      ['np_50', 'NP 50%'],
-                      ['default', '默认效果'],
+                      ['ignore', '无'],
+                      ['np_50', 'NP50%'],
+                      ['default', '羁绊效果'],
                     ] as [GrandBondCeEffect, string][]
                   ).map(([val, lbl]) => (
                     <button

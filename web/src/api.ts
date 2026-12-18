@@ -3,6 +3,7 @@ import type {
   BondCeCatalogItem,
   BondOptimizerRequest,
   BondTeamRecommendation,
+  CommandCodeCatalogItem,
   MasterEquipCatalogItem,
   OwnedServantRecord,
   PlanImportResponse,
@@ -56,7 +57,15 @@ export const api = {
     requestJson<ServantCatalogItem[]>(
       `/api/catalog/servants?q=${encodeURIComponent(q)}&limit=${limit}`
     ),
+  getServantBySn: (sn: string) =>
+    requestJson<ServantCatalogItem[]>(
+      `/api/catalog/servants?sn=${encodeURIComponent(sn)}&limit=1`
+    ),
   listMasterEquips: () => requestJson<MasterEquipCatalogItem[]>('/api/catalog/master-equips'),
+  listCommandCodes: (q = '', limit = 250) =>
+    requestJson<CommandCodeCatalogItem[]>(
+      `/api/catalog/command-codes?q=${encodeURIComponent(q)}&limit=${limit}`
+    ),
   expandNames: (servant_names: string[], np_names: string[] = [], exact = false) =>
     requestJson<{ expanded: string[] }>('/api/support/expand-names', {
       method: 'POST',

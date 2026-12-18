@@ -256,6 +256,7 @@ def optimize_bond_teams(
     relevant = set(request.support_required_traits)
     for ce, _, _ in pool:
         relevant.update(ce.required_traits)
+        relevant.update(ce.required_all_traits)
     class_sensitive = any(ce.required_classes for ce, _, _ in pool)
     groups: dict[tuple, list[OwnedServantRecord]] = defaultdict(list)
     for s in candidates:
@@ -392,6 +393,7 @@ def optimize_bond_teams(
                 ce = pool[j][0]
                 if ce.applies_to(s, is_bearer=bearer == i):
                     traits.update(set(ce.required_traits).intersection(s.traits))
+                    traits.update(set(ce.required_all_traits).intersection(s.traits))
             slots.append(
                 BondTeamSlotResult(
                     slot=i + 1,

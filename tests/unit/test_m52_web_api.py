@@ -161,7 +161,7 @@ def test_roster_crud_chaldea_import_atlas_sync_and_bond_optimizer(tmp_path: Path
         assert put_res.status_code == 200
         assert put_res.json()["is_grand"] is True
 
-        # 5. Bond CEs list & update (enable good +20% trait CE)
+        # 5. Bond CEs list & update (enable real CN 'inspection_report' 秩序且善 +20% CE)
         ces_res = client.get("/api/roster/bond-ces")
         assert ces_res.status_code == 200
         ces = ces_res.json()
@@ -169,7 +169,7 @@ def test_roster_crud_chaldea_import_atlas_sync_and_bond_optimizer(tmp_path: Path
         updated_ces = [
             {
                 "ce_id": c["id"],
-                "owned": c["owned"] or c["id"] == "trait_good",
+                "owned": c["owned"] or c["id"] == "inspection_report",
                 "mlb": True,
                 "count": 1,
             }
@@ -177,7 +177,20 @@ def test_roster_crud_chaldea_import_atlas_sync_and_bond_optimizer(tmp_path: Path
         ]
         save_ces = client.put("/api/roster/bond-ces", json=updated_ces)
         assert save_ces.status_code == 200
-        assert any(c["id"] == "trait_good" and c["owned"] for c in save_ces.json())
+        assert any(c["id"] == "inspection_report" and c["owned"] for c in save_ces.json())
+
+        # Verify Morgan exact lookup returns real Atlas avatar & single_ally for S2
+        morgan_res = client.get("/api/catalog/servants?sn=704000")
+        assert morgan_res.status_code == 200
+        morgan_item = morgan_res.json()[0]
+        assert morgan_item["skill_target_kinds"][1] == "single_ally"
+        assert morgan_item["avatar_url"].startswith("https://")
+        assert len(morgan_item["skill_icons"]) == 3
+
+        # Verify Command Codes catalog
+        cc_res = client.get("/api/catalog/command-codes?limit=10")
+        assert cc_res.status_code == 200
+        assert len(cc_res.json()) == 10
 
         # 6. Optimize bond team (grand_pillar mode with 2 Grand servants)
         opt_res = client.post(

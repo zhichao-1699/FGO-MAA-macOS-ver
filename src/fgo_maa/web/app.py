@@ -1,6 +1,7 @@
 """Localhost console API. The CLI must bind its ASGI server to 127.0.0.1."""
 
 import asyncio
+import json
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,10 +36,17 @@ from fgo_maa.web.coordinator import (
     resolve_plan_from_source,
 )
 from fgo_maa.web.presets import PresetStore
-from fgo_maa.web.roster_store import RosterStore, sync_atlas_cn_metadata
+from fgo_maa.web.roster_store import (
+    RosterStore,
+    parse_atlas_command_codes,
+    parse_atlas_mystic_codes,
+    parse_atlas_nice_servants,
+    sync_atlas_cn_metadata,
+)
 from fgo_maa.web.schemas import (
     BondCeCatalogItem,
     ChaldeaRosterImportRequest,
+    CommandCodeCatalogItem,
     ExpandNamesRequest,
     MasterEquipCatalogItem,
     PlanImportRequest,
@@ -129,6 +137,67 @@ def create_app(
     )
     presets = PresetStore(presets_path)
     roster_store = RosterStore(roster_db)
+
+    atlas_dir = project_root / "data/atlas_cn"
+    atlas_servants_by_sn: dict[str, dict[str, Any]] = {}
+    atlas_servants_by_name: dict[str, dict[str, Any]] = {}
+    atlas_master_equips: list[MasterEquipCatalogItem] = []
+    atlas_command_codes: list[CommandCodeCatalogItem] = []
+
+    def _load_local_atlas_cache() -> None:
+        nonlocal atlas_servants_by_sn, atlas_servants_by_name
+        nonlocal atlas_master_equips, atlas_command_codes
+        compact_file = atlas_dir / "compact_servants.json"
+        svt_file = atlas_dir / "nice_servant.json"
+        if compact_file.is_file():
+            try:
+                parsed = json.loads(compact_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    atlas_servants_by_sn = parsed
+                    atlas_servants_by_name = {
+                        v["name"]: v for v in parsed.values() if v.get("name")
+                    }
+                    if atlas_fetcher is None and roster_store.atlas_meta_count() == 0:
+                        roster_store.upsert_atlas_metadata(parsed)
+            except Exception:
+                pass
+        elif svt_file.is_file():
+            try:
+                parsed = parse_atlas_nice_servants(json.loads(svt_file.read_text(encoding="utf-8")))
+                atlas_servants_by_sn = parsed
+                atlas_servants_by_name = {
+                    v["name"]: v for v in parsed.values() if v.get("name")
+                }
+                compact_file.write_text(json.dumps(parsed, ensure_ascii=False), encoding="utf-8")
+                if atlas_fetcher is None and roster_store.atlas_meta_count() == 0:
+                    roster_store.upsert_atlas_metadata(parsed)
+            except Exception:
+                pass
+        mc_file = atlas_dir / "nice_mystic_code.json"
+        if mc_file.is_file():
+            try:
+                atlas_master_equips = [
+                    MasterEquipCatalogItem(**item)
+                    for item in parse_atlas_mystic_codes(
+                        json.loads(mc_file.read_text(encoding="utf-8"))
+                    )
+                ]
+            except Exception:
+                pass
+        cc_file = atlas_dir / "nice_command_code.json"
+        if cc_file.is_file():
+            try:
+                atlas_command_codes = [
+                    CommandCodeCatalogItem(**item)
+                    for item in parse_atlas_command_codes(
+                        json.loads(cc_file.read_text(encoding="utf-8"))
+                    )
+                ]
+            except Exception:
+                pass
+
+    _load_local_atlas_cache()
+
     coordinator = RunCoordinator(
         project_root=project_root,
         telemetry_db=telemetry_db,
@@ -221,6 +290,8 @@ def create_app(
 
     @app.get("/api/catalog/master-equips")
     def master_equips():
+        if atlas_master_equips:
+            return atlas_master_equips
         return [
             MasterEquipCatalogItem(
                 sn=str(item.sn),
@@ -231,14 +302,32 @@ def create_app(
             for item in catalog.master_equips
         ]
 
-    @app.get("/api/catalog/servants")
-    def servants(q: str = "", limit: int = Query(default=30, ge=0)):
-        known = {form.sn for form in KNOWN_MULTI_FORM_SERVANTS}
+    @app.get("/api/catalog/command-codes")
+    def command_codes(q: str = "", limit: int = Query(default=60, ge=0)):
+        query = q.strip().casefold()
         items = (
-            catalog.search_servants(q, limit=limit)
-            if q.strip()
-            else sorted(catalog.servants, key=lambda item: item.sn not in known)[:limit]
+            [c for c in atlas_command_codes if query in c.name.casefold() or query in c.id]
+            if query
+            else atlas_command_codes
         )
+        return sorted(items, key=lambda c: (-c.rarity, c.id))[:limit]
+
+    @app.get("/api/catalog/servants")
+    def servants(q: str = "", sn: str = "", limit: int = Query(default=30, ge=0)):
+        known = {form.sn for form in KNOWN_MULTI_FORM_SERVANTS}
+        if sn.strip():
+            found = catalog.get_by_sn(sn.strip())
+            items = (found,) if found is not None else ()
+        elif q.strip():
+            exact = catalog.get_by_sn(q.strip())
+            searched = list(catalog.search_servants(q, limit=limit))
+            if exact is not None and all(s.sn != exact.sn for s in searched):
+                searched = [exact, *searched[: max(0, limit - 1)]]
+            items = tuple(searched)
+        else:
+            items = tuple(
+                sorted(catalog.servants, key=lambda item: item.sn not in known)[:limit]
+            )
         result = []
         for item in items:
             forms = [
@@ -246,9 +335,18 @@ def create_app(
                 for form in KNOWN_MULTI_FORM_SERVANTS
                 if form.sn == item.sn
             ]
+            atlas_info = atlas_servants_by_sn.get(item.sn) or atlas_servants_by_name.get(item.name)
+            base_dump = item.model_dump()
+            if atlas_info:
+                if atlas_info.get("skill_names"):
+                    base_dump["skill_names"] = atlas_info["skill_names"]
+                if atlas_info.get("skill_target_kinds"):
+                    base_dump["skill_target_kinds"] = atlas_info["skill_target_kinds"]
             result.append(
                 ServantCatalogItem(
-                    **item.model_dump(),
+                    **base_dump,
+                    avatar_url=atlas_info.get("avatar_url", "") if atlas_info else "",
+                    skill_icons=atlas_info.get("skill_icons", []) if atlas_info else [],
                     forms=forms,
                     has_distinct_kits=any(form.distinct_kit for form in forms),
                 )
@@ -331,11 +429,14 @@ def create_app(
                     id=ce.id,
                     name=ce.name,
                     cost=ce.cost,
+                    atlas_id=ce.atlas_id,
+                    icon_url=ce.icon_url,
                     bonus_percent=ce.bonus_percent,
                     bonus_flat=ce.bonus_flat,
                     non_mlb_percent=ce.non_mlb_percent,
                     non_mlb_flat=ce.non_mlb_flat,
                     required_traits=list(ce.required_traits),
+                    required_all_traits=list(ce.required_all_traits),
                     required_classes=list(ce.required_classes),
                     self_only=ce.self_only,
                     note=ce.note,
@@ -354,11 +455,17 @@ def create_app(
     @app.post("/api/catalog/sync-atlas")
     def sync_atlas():
         try:
-            return sync_atlas_cn_metadata(
+            res = sync_atlas_cn_metadata(
                 roster_store,
-                cache_path=project_root / "data/atlas_cn_servants.json",
+                cache_path=(atlas_dir / "nice_servant.json") if atlas_fetcher is None else None,
                 fetcher=atlas_fetcher,
             )
+            if atlas_fetcher is None:
+                compact_file = atlas_dir / "compact_servants.json"
+                if compact_file.is_file():
+                    compact_file.unlink()
+                _load_local_atlas_cache()
+            return res
         except Exception as exc:
             raise HTTPException(502, f"Atlas CN sync failed: {exc}") from exc
 
