@@ -1,6 +1,6 @@
 # fgo-maa
 
-- **状态**：active（M0 ~ M5.3 全部落地，**722 项单测全绿**；本地 Web 控制台运行于 `http://127.0.0.1:8765`，含仿游戏编队与可视化剧本执行首页、剧本工坊直推、多模组智能助战、从者仓库 `REQ-14`、三模式羁绊最大化配队器 `REQ-15` 与调试记录页）
+- **状态**：active（M0 ~ M5.3 全部落地并已推送 GitHub，**722 项单测全绿**；本地 Web 控制台已内置 Atlas CN 451 从者/26 御主礼装/212 指令纹章与 20 张国服真实羁绊礼装库，可一键启动 `fgo-maa web` 于 `http://127.0.0.1:8765`）
 - **目标**：基于 MaaFramework 面向 Apple Silicon Mac (`macOS 27.3`) + PlayCover 国服 FGO，原生重构 FGA 核心逻辑，构建支持双层扩展与本地 Web 控制台的 FGO 自动化工具，并实践规范驱动的 Antigravity + Codex 多 Agent 联合开发。
 
 ## 主控 Agent（Antigravity）工作准则（本子项目全局硬规则）
@@ -15,7 +15,8 @@
 - **Codex 固定档位**：`-m gpt-6-astra -c model_reasoning_effort=medium`（实测可用，严禁擅自升降档）
 - Git 仓库：独立仓库，远程 `origin` 为 `git@github.com:zhichao-1699/FGO-automation-from-MAA-framework.git`
 - Python 环境：`uv`（`0.13.17`）+ Python 3.12.16 + `maafw==6.0.0`（`.venv` 已建）
-- 运行：`.venv/bin/fgo-maa run --plan scripts/example_3t.yaml --max-runs 3 --save-draw`（支持 `--plan <yaml|.fga>` / `--fga-cmd` / `validate-plan`）
+- 运行 Web 控制台：`/Volumes/Zhichao_Bak/codex/1-Tests/projects/202612-fgo-maa/.venv/bin/fgo-maa web --project-root /Volumes/Zhichao_Bak/codex/1-Tests/projects/202612-fgo-maa --port 8765`
+- 运行 CLI 刷本：`.venv/bin/fgo-maa run --plan scripts/example_3t.yaml --max-runs 3 --save-draw`（支持 `--chaldea-url` / `--plan` / `--fga-cmd` / `validate-plan`）
 - 测试与检查：`.venv/bin/pytest` && `.venv/bin/ruff check src tests`
 
 ## 架构硬约束
@@ -39,7 +40,7 @@
 - [x] **Milestone 4.5 完成（BBchannel 对标核心增强）**：Codex（`gpt-6-astra medium`）并行完成 `M4.5-01`（发牌条件技能 + 逐槽多档/暴击选卡 + 补刀策略 + 令咒回血 + 助战宝具/附加技能/冠位双礼装筛选）与 `M4.5-02`（可控吃苹果顺延/圣晶石安全锁 + 满羁绊/掉落达标停机/防卡死留证 + 从者/御主别名元数据检索）；主控完成 720p `bond_max` / `refill` 实机模板裁剪、`agent/refill_actions.py`、`battle_actions.py` / `runner.py` / `cli.py`（`--refill`/`--stop-on-max-bond`/`--drop-stop`/`lookup`）全链路集成（566 项测试全绿）
 - [x] **Milestone 4.6 ~ 4.7 完成（实机收口 + 冠位/主被动/异常保护全通）**：修复 `BUG-01~08` 并落地 `REQ-01~13`——Apple Vision 离线 OCR、Chaldea Laplace 分享链接直导、纯 OCR 助战筛选（290px 滑距、移除 `fallback=first`、同模组异名灵基自动展开、从者名+宝具名多形态筛选、冠位战 3 礼装+双星盘 `+62/+16` + 羁绊礼装 `NP50%/默认` + `no_more_grand` 提前刷新、双场景「技能显示切换」主被动 3+5 技能逐槽读数与懒切换合并）、冠位编队双开关弹窗、满 9 绊停机、首通退回与续刷「上次执行」、战斗菜单自动关「技能使用确认」、以及全局异常保护（日替/友情点/维护/断网/黑屏闪退/断连留证即停，29 实图 0 误报）（637 项测试全绿）
 - [x] **Milestone 5.1 完成（本地 Web 控制台 MVP 初版）**：Codex（`gpt-6-astra medium`）完成 `M5.1-01` FastAPI 仅本机环回后端（`src/fgo_maa/web/`：`RunCoordinator`、`PresetStore`、`WebSocket` 实时推送、Chaldea/FGA/YAML 导入、多模组从者目录、遥测/异常留证与 27 项单测）；主控完成审阅加固（补齐 IPv6 `::1` 环回）、`fgo-maa web` CLI 与 React + Vite + Tailwind v4 + TypeScript 迦勒底暗色终端前端（总览监控 / 剧本工坊 / 多模组智能助战 / 护肝与工具箱 / 暗亮切换 + M5.3 仓库与羁绊配队器预览）（665 项测试全绿）
-- [x] **Milestone 5.2 ~ 5.3 完成（编队执行首页重构 + `REQ-14` 从者仓库 + `REQ-15` 羁绊配队器全量落地）**：Codex（`gpt-6-astra medium`）完成 `M5.2-01`（`domain/roster.py`、`domain/bond_optimizer.py`、`web/roster_store.py` + 55 项单测，400 从者 + 20 礼装求解 0.16s）；主控完成审阅加固、FastAPI 全套仓库/Atlas CN 同步/羁绊配队/御主礼装/Chaldea 编队提取 API 与实机羁绊升级自动回写，并将前端重构为「编队与执行（默认首页：普通战斗 / 冠位战 / 冠位柱子战 6 槽编队 + 仿游戏逐波技能/换人/目标/宝具/出卡可视化编排 + 刷本次数/苹果/茶壶/风暴罐/羁绊守卫一体化统筹）→ 剧本工坊（自动输出至执行页）→ 智能助战 → 从者仓库 → 羁绊配队（一键应用至执行页）→ 调试与记录（纯日志与异常留证，无统计 KPI）」（**722 项测试全绿**）
+- [x] **Milestone 5.2 ~ 5.3 完成（编队执行首页重构 + Atlas CN 本地建库 + `REQ-14` 从者仓库 + `REQ-15` 羁绊配队器全量落地）**：Codex（`gpt-6-astra medium`）完成 `M5.2-01`（`domain/roster.py`、`domain/bond_optimizer.py`、`web/roster_store.py` + 55 项单测，400 从者 + 20 礼装求解 0.16s）；主控完成审阅加固、拉取并落盘 Atlas Academy CN 静态库（`data/atlas_cn/`：451 可出战从者头像/特性/技能图标/精确单体目标、26 御主礼装图标、212 指令纹章、20 张国服真实羁绊/特性+20% 礼装）、6 敌目标与 BBC 式暴击/纹章/宝具混排出卡策略，并将前端打磨为「编队与执行（默认首页：普通/冠位战/冠位柱子战 6 槽拖拽换位 + 真实头像/技能图标 + 冠位羁绊礼装三选一小方框 + 分组全显礼装下拉 + 左右分栏可视化操作台与模态选人弹窗 + 紧凑刷本统筹栏且移除圣晶石）→ 剧本工坊（自动输出至执行页）→ 智能助战 → 从者仓库 → 羁绊配队（6 槽编队式所见即所得锁定 + 真实国服礼装库 + 一键应用）→ 调试与记录（末位纯日志与异常留证页）」（**722 项测试全绿**）
 
 ## 延伸记录（按需查阅）
 - `notes/handoff.md`：**跨会话无缝交接快照**（M4.6 实机验收后完整基线、本机环境备忘、Codex 派单配方与下阶段接续入口）

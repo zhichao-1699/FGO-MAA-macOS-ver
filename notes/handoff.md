@@ -3,7 +3,7 @@
 > 供新会话主控 Agent 无缝接续，无需重扫历史对话。开工前请先读本项目 `AGENTS.md` 与本文件。
 
 ## 1. 当前基线快照
-- **Git 状态**：`main` 分支干净，无残留 `git worktree`（已完成 M0 ~ M4.6 全链路开发、实机回归与提交；未 `git push`，按需由用户指示推送）。
+- **Git 状态**：`main` 分支干净、已同步推送至 `origin/main`（GitHub），无残留 `git worktree`。
 - **全量验证状态**：`.venv/bin/pytest` **722 passed (0 failed, 0 skipped)**，`.venv/bin/ruff check src tests` **All checks passed!**；前端 `web/` `tsc -b && vite build` 零错通过；架构边界干净（`domain/` 零 `maa/cv2/numpy`，`vision/` 零 `maa`）。
 - **已完成里程碑总览**：
   - **M0 ~ M1**：`uv` + Python 3.12 + `maafw==6.0.0` 就绪；PlayCover `4.0.0.maa` + macOS 27.3 锁定默认 **`hybrid`** 通道（ScreenCaptureKit 裁 28pt 标题栏输出 `1280×720` + MaaTools v4 6 字节 `TUCH` 后台触控）；国服 720p 基础外循环与 `capture`/`crop`/`run` CLI 通关。
@@ -24,10 +24,10 @@
     - 实机核验冠位编队页 `Party_StartQuest`（`1.000`）与底部风暴罐/茶壶双开关弹窗完全兼容，并完成「冠位助战筛选 → 进入冠位编队页停机（未进战）」实机验证；
     - 完成 `REQ-11` 主被动技能识别与「技能显示切换」`(847, 130)` 联动：在冠位战与「术之修炼场 初级」双场景实采核验，实现标题黄/青标零 OCR 模式识别、单槽暗锁判 `0` + `skill_ten.png` 极速判 `10` + 内缩黑边白字过滤单次批量 OCR 读 `1..9`（含 `6,10,6,6,10` 实测全对）、主被动双筛懒切换按行合并与 `--support-min-skill`；
     - 完成 `REQ-13` 全局异常保护机制（`hooks/anomaly.py` + `FgoRunner` 外循环协同，CLI 默认开启）：覆盖日替刷新、登录助战友情点汇总、登录奖励、异常退标题、维护/持续断网、连续黑屏闪退与 PlayTools 断连/锁屏截屏失败，触发即留证并 `post_stop()`；全部 29 张国服 720p 实图 OCR 审计 **0 误报**。
-  - **M5.2 ~ M5.3（本地 Web 控制台重构 + `REQ-14` 从者仓库 + `REQ-15` 羁绊最大化配队器全量落地）**：
-    - `specs/M5.2-01-roster-and-bond-optimizer.md`（Codex 实现 + 主控审阅加固合入）：`domain/roster.py`（从者练度模型、22 张内置国服羁绊/特性+20% 礼装表、Atlas 特性汉化、Chaldea 账户 JSON 导入）、`domain/bond_optimizer.py`（普通战斗 / 冠位战 / 冠位柱子战三模式等价类压缩 + 分支定界求解器，400 从者 + 20 礼装 0.16s）、`web/roster_store.py`（SQLite `data/roster.db` 持久化 + 按需 Atlas CN 图鉴同步）+ 55 项单测；
-    - Web 后端扩展（`schemas/coordinator/app.py` + `test_m52_web_api.py`）：加载 `master_info.json` 暴露 `/api/catalog/master-equips`、Chaldea 链接解析同步提取编队从者与御主礼装、`RunCoordinator` 监听羁绊升级事件自动回写仓库、完整 `/api/roster/*` 与 `/api/optimizer/bond` REST 接口；
-    - 前端全面重构（6 页顺序）：`编队与执行`（默认首页：普通/冠位战/冠位柱子战 6 位编队 + 冠位 3 槽礼装 + 仿游戏内操作逐波可视化点选技能/换人联动前排/目标/宝具/出卡 + 刷本次数/苹果/茶壶/风暴罐/羁绊守卫一体化统筹）→ `剧本工坊`（转换后自动同步剧本与编队至执行页）→ `智能助战` → `从者仓库`（Chaldea 导入/Atlas 同步/点亮编辑）→ `羁绊配队`（三模式穷举 + 一键应用至执行页）→ `调试与记录`（末位纯日志/历史记录/异常留证页，移除 KPI 统计）。
+  - **M5.2 ~ M5.3（本地 Web 控制台重构 + Atlas CN 真实本地库 + `REQ-14` 从者仓库 + `REQ-15` 羁绊最大化配队器全量落地）**：
+    - `specs/M5.2-01-roster-and-bond-optimizer.md`（Codex 实现 + 主控审阅加固并核验 Atlas CN 实装数据）：`domain/roster.py`（从者练度模型、20 张核验自 Atlas CN `nice_equip.json` 的真实国服羁绊礼装含 9 张 +20% 特性/职阶 AND/OR 礼装、Atlas 特性汉化、Chaldea 账户 JSON 导入）、`domain/bond_optimizer.py`（普通战斗 / 冠位战 / 冠位柱子战三模式等价类压缩 + 分支定界求解器，400 从者 + 20 礼装 0.16s）、`web/roster_store.py`（SQLite `data/roster.db` 持久化 + Atlas CN 静态库解析与极速缓存 `data/atlas_cn/compact_servants.json`）+ 55 项单测；
+    - 领域与后端扩展（`domain/plan.py`、`battle_actions.py`、`web/{schemas,coordinator,app}.py` + `test_m52_web_api.py`）：支持 6 敌方目标（`TargetEnemyAction.enemy 1..6` + `ENEMY_TARGETS_6`）、`CardSlotRule.command_codes`、`/api/catalog/servants?sn=` 精确查询（返回真实头像、技能图标与精确 `single_ally` 目标）、`/api/catalog/master-equips`（26 套真实御主礼装与技能图标）、`/api/catalog/command-codes`（212 张国服指令纹章）、Chaldea 链接解析同步提取编队从者与御主礼装、`RunCoordinator` 羁绊升级自动回写仓库、全套 `/api/roster/*` 与 `/api/optimizer/bond` 接口；
+    - 前端 6 页终版体验：`编队与执行`（默认首页：普通/冠位战/冠位柱子战、6 槽拖拽换位含助战拖后排、真实头像与技能图标、冠位羁绊礼装「无/NP50%/羁绊效果」三选一小方框、原生分组全显礼装下拉、左右分栏可视化剧本操作台+模态选人弹窗+3敌/6敌切换+令咒归位御主区+BBC式暴击/纹章/宝具混排策略、紧凑刷本统筹底栏且移除圣晶石）→ `剧本工坊`（直推执行页）→ `智能助战` → `从者仓库` → `羁绊配队`（6 槽编队式所见即所得锁定 + 真实国服礼装库 + 一键应用）→ `调试与记录`（末位纯日志/历史/异常留证页，无 KPI 卡片）。
 
 ## 2. 本机实机环境与关键备忘
 1. **当前 PlayCover FGO 实机状态**（2026-12-18 04:02 测试收尾后）：
@@ -54,9 +54,10 @@
 4. 交回必验：检查白名单 → 通读 `git diff` → 亲跑 `pytest` + `ruff` → fast-forward 合入 `main` → 清理 worktree/分支。
 
 ## 4. 下次会话直接接续入口
-1. **入口 A（当前主线）——对齐并启动 Milestone 5（本地 Web 控制台）**：
-   - 核心后端基础设施（M0 ~ M4.7，`REQ-01~13` 与 `BUG-01~08`）已全部收口并 637 项单测全绿；
-   - 按 Web UI 设计方案评审确认技术栈与分期范围后启动实施（M5.1 核心控制台与实时运行 → M5.2 剧本工坊/多模组助战/模板裁切 → M5.3 个人从者仓库 `REQ-14` 与羁绊最大化配队器 `REQ-15`）；
-   - 分工建议：FastAPI 后端、RunCoordinator、从者仓库存储与羁绊配队求解算法写 spec 交 Codex，前端页面与联调由主控主导。
-2. **入口 B（按需补充）——实机联调抽检**：
-   - 待 Mac 解锁后可在「术之修炼场 初级」补跑一次 `REQ-11` 主被动联动进编队页抽检，及 `REQ-02` 冷启动过更新实机抽检。
+1. **入口 A（当前主线）——Web 控制台实机联调与细节收口**：
+   - 用户通过 `fgo-maa web --port 8765` 实测新版前端（编队拖拽、可视化剧本编排、从者仓库 Chaldea 导入、羁绊最大化配队）后，按反馈微调交互并补实机验证：
+     - 6 敌关卡实机截图采集并精确标定 `BattleCoords720p.ENEMY_TARGETS_6`；
+     - 实机测试通过 Web 控制台发起一次完整 3T 刷本与软停/急停、`REQ-11` 主被动联动抽检，以及 `REQ-02` 冷启动过更新抽检；
+     - 按需补充「截屏框选裁切助战模板」或「灵基一览自动扫描入库」。
+2. **入口 B（扩展功能）**：
+   - 指令纹章视觉识别接入 `CommandCardParser`（当前 `CardSlotRule.command_codes` 已落入 IR 与 Web UI，实机自动识别纹章图标待采夹具后接入）。
