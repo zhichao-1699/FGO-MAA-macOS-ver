@@ -310,8 +310,8 @@ def test_cli_m45_flags_and_lookup():
         == 0
     )
 
-    bb_db = PROJECT_ROOT / "refs/BBC/BBchannel/servant_info_CH.json"
-    if bb_db.is_file():
+    master_db = PROJECT_ROOT / "database/master/servants.json"
+    if master_db.is_file():
         assert (
             cli_main(["lookup", "学妹", "--project-root", str(PROJECT_ROOT), "--limit", "3"]) == 0
         )

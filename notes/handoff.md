@@ -13,7 +13,7 @@
 | 层级 | 默认路径 | 环境变量覆盖 | 内容与分享策略 |
 | :--- | :--- | :--- | :--- |
 | **1. 运行框架** | 项目根（`src/`、`assets/`、`web/`） | — | 代码、720p 国服基础模板、编译后前端静态页（提交 Git） |
-| **2. 离线总库** | `database/master/` | `FGO_MAA_MASTER_DB_DIR` | 可离线打包分享：`servants.json`（451 从者，含 `collection_no`、`trait_variants` 及全量 451 名 `bond_growth` 0→15 经验表）、`equips.json`（2546 礼装含真实 `atk_max`）、`master_equips.json`（26 御主礼装）、`command_codes.json`（212 纹章）、`multi_form_servants.json`（33 多形态自动分类）、`ce_templates/`（23 内置 720p 助战礼装识别模板） |
+| **2. 离线总库** | `database/master/` | `FGO_MAA_MASTER_DB_DIR` | 100% 独立离线分享（已合入全部社区简称/别名，彻底解耦 `refs/BBC`）：`servants.json`（451 从者，含 `collection_no`、`trait_variants`、全量 `bond_growth` 0→15 经验表与 384+ 社区昵称）、`equips.json`（2546 礼装含真实 `atk_max`）、`master_equips.json`（26 御主礼装）、`command_codes.json`（212 纹章）、`multi_form_servants.json`（33 多形态自动分类）、`ce_templates/`（23 内置 720p 助战礼装识别模板） |
 | **3. 个人库** | `user_data/` | `FGO_MAA_USER_DATA_DIR` | 严禁随框架分享：`roster.db`（个人从者/礼装仓库 SQLite）、`presets.json`（编队预设）、`run_settings.json`（独立刷本统筹参数）、`telemetry.db`（WAL 刷本遥测）、`logs/`、`support_templates/ces/`（用户自建助战礼装模板） |
 
 ## 3. 后端代码地图（`src/fgo_maa/`）

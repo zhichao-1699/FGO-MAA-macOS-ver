@@ -880,23 +880,32 @@ def _cmd_lookup(args: argparse.Namespace) -> int:
         cwd_root = Path(".").resolve()
         pkg_root = Path(__file__).resolve().parents[2]
         project_root = cwd_root if (cwd_root / "assets").is_dir() else pkg_root
-    servant_path = (
-        Path(args.servant_db)
-        if args.servant_db
-        else project_root / "refs/BBC/BBchannel/servant_info_CH.json"
-    )
-    master_path = (
-        Path(args.master_db)
-        if args.master_db
-        else project_root / "refs/BBC/BBchannel/master_info.json"
-    )
-    if not servant_path.is_file():
-        print(f"ERROR: servant metadata DB not found at {servant_path}", file=sys.stderr)
-        return 1
-    catalog = GameDataCatalog.from_bbchannel_files(
-        servant_path=servant_path,
-        master_path=master_path if master_path.is_file() else None,
-    )
+    if args.servant_db or args.master_db:
+        servant_path = (
+            Path(args.servant_db)
+            if args.servant_db
+            else project_root / "database/master/servants.json"
+        )
+        master_path = (
+            Path(args.master_db)
+            if args.master_db
+            else project_root / "database/master/master_equips.json"
+        )
+        if not servant_path.is_file():
+            print(f"ERROR: servant metadata DB not found at {servant_path}", file=sys.stderr)
+            return 1
+        catalog = GameDataCatalog.from_bbchannel_files(
+            servant_path=servant_path,
+            master_path=master_path if master_path.is_file() else None,
+        )
+    else:
+        catalog = _try_load_default_catalog(project_root)
+        if catalog is None or not catalog.servants:
+            print(
+                f"ERROR: servant metadata DB not found under {project_root / 'database/master'}",
+                file=sys.stderr,
+            )
+            return 1
     matches = catalog.search_servants(args.query, limit=args.limit)
     if not matches:
         print(f"No servants matched {args.query!r}")

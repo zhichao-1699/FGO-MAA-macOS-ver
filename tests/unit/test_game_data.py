@@ -124,13 +124,12 @@ def test_json_files_and_standard_fields(tmp_path, catalog):
     assert GameDataCatalog.from_bbchannel_dicts().find_servant("anything") is None
 
 
-def test_real_bbchannel():
-    root = Path(__file__).resolve().parents[2] / "refs/BBC/BBchannel"
-    servant_path, master_path = root / "servant_info_CH.json", root / "master_info.json"
-    if not servant_path.exists() or not master_path.exists():
-        pytest.skip("BBchannel reference files unavailable")
-    catalog = GameDataCatalog.from_bbchannel_files(servant_path, master_path)
-    assert len(catalog.servants) > 300 and len(catalog.master_equips) > 10
+def test_real_master_db_catalog():
+    master_dir = Path(__file__).resolve().parents[2] / "database/master"
+    servant_path, master_path = master_dir / "servants.json", master_dir / "master_equips.json"
+    assert servant_path.exists() and master_path.exists()
+    catalog = GameDataCatalog.from_master_db_files(servant_path, master_path)
+    assert len(catalog.servants) > 400 and len(catalog.master_equips) > 20
     for query in ("摩根", "光之高扬斯卡娅", "学妹", "帝王花"):
         assert catalog.find_servant(query) is not None
     assert catalog.find_master_equip("魔术礼装·迦勒底战斗服") is not None

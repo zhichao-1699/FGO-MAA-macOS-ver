@@ -320,6 +320,20 @@ def build_master_database(
     )
     bbc_by_sn = {s.sn: s for s in bbc_catalog.servants if s.sn}
 
+    existing_aliases_by_sn: dict[str, list[str]] = {}
+    existing_svts_out = output_dir / "servants.json"
+    if existing_svts_out.is_file():
+        try:
+            loaded_svts = json.loads(existing_svts_out.read_text(encoding="utf-8"))
+            if isinstance(loaded_svts, list):
+                for item in loaded_svts:
+                    if isinstance(item, Mapping) and item.get("sn") and item.get("aliases"):
+                        existing_aliases_by_sn[str(item["sn"])] = [
+                            str(a).strip() for a in item["aliases"] if str(a).strip()
+                        ]
+        except Exception:
+            existing_aliases_by_sn = {}
+
     multi_form_profiles = extract_multi_form_profiles_from_atlas(raw_servants)
     forms_by_sn: dict[str, list[ServantFormProfile]] = {}
     for prof in multi_form_profiles:
@@ -360,6 +374,7 @@ def build_master_database(
                 np_color = NP_CARD_MAP.get(str(nps[-1].get("card", "")).lower())
 
         aliases_set: list[str] = list(bbc_s.aliases) if bbc_s else []
+        aliases_set.extend(existing_aliases_by_sn.get(sn, ()))
         if bbc_s and bbc_s.name and bbc_s.name != name:
             aliases_set.insert(0, bbc_s.name)
         for prof in forms_by_sn.get(sn, ()):
