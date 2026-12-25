@@ -68,6 +68,28 @@ int main(int argc, const char *argv[]) {
 """
 
 
+VISION_OCR_SOURCE = _VISION_SOURCE
+
+
+def _resolve_bundled_ocr_binary() -> Path | None:
+    """Return a pre-compiled Vision OCR helper when running from a packaged app."""
+    env_bin = os.environ.get("FGO_MAA_VISION_OCR_BIN")
+    candidates: list[Path] = []
+    if env_bin:
+        candidates.append(Path(env_bin))
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "bin" / "fgo-maa-vision-ocr")
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "bin" / "fgo-maa-vision-ocr")
+        candidates.append(exe_dir.parent / "Resources" / "bin" / "fgo-maa-vision-ocr")
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 class AppleVisionOcrEngine:
     """Compile once per instance on first use; failures leave OCR optional.
 
@@ -83,6 +105,10 @@ class AppleVisionOcrEngine:
 
     def _compile(self) -> Path:
         if self._binary is not None and self._binary.is_file():
+            return self._binary
+        bundled = _resolve_bundled_ocr_binary()
+        if bundled is not None:
+            self._binary = bundled
             return self._binary
         digest = hashlib.sha256(_VISION_SOURCE.encode("utf-8")).hexdigest()[:12]
         cached_binary = Path(tempfile.gettempdir()) / f"fgo-maa-vision-ocr-{digest}"

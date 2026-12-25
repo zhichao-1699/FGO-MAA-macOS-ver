@@ -1,8 +1,10 @@
 # Upstream reference clones (large, nested git repos; read-only local refs)
 refs/
 
-# Python / uv / virtual environments
+# Python / uv / virtual environments & visible build caches
+venv/
 .venv/
+build_cache/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -29,10 +31,10 @@ tmp/
 .env.*
 local_config.yaml
 
-# Web frontend dependencies & personal user data (Master DB in database/master/ stays tracked!)
+# Web frontend dependencies & personal user data
+# (Master DB in database/master/ and compiled frontend in src/fgo_maa/web/static/ stay tracked!)
 web/node_modules/
 web/*.tsbuildinfo
-src/fgo_maa/web/static/
 data/
 user_data/
 assets/support_templates/

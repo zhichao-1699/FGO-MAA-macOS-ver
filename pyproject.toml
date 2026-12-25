@@ -19,6 +19,7 @@ fgo-maa = "fgo_maa.cli:main"
 [dependency-groups]
 dev = [
     "httpx>=0.28.0",
+    "pyinstaller>=6.10.0",
     "pytest>=8.3.0",
     "ruff>=0.9.0",
 ]

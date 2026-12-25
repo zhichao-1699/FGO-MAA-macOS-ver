@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  BookOpen,
   Bug,
   Calculator,
   Database,
@@ -15,6 +16,7 @@ import { api, connectEventsWs } from './api';
 import { BondOptimizerTab } from './components/BondOptimizerTab';
 import { DebugLogTab } from './components/DebugLogTab';
 import { FormationExecTab } from './components/FormationExecTab';
+import { GuideTab } from './components/GuideTab';
 import { PlanStudioTab } from './components/PlanStudioTab';
 import { RosterTab } from './components/RosterTab';
 import { RunControlModal } from './components/RunControlModal';
@@ -52,7 +54,7 @@ function isBlankDraft(p: PresetConfig): boolean {
   return !hasServant && !hasActions && !p.plan_source.trim();
 }
 
-type TabKey = 'formation' | 'plan' | 'roster' | 'optimizer' | 'tools' | 'debug';
+type TabKey = 'formation' | 'plan' | 'roster' | 'optimizer' | 'tools' | 'debug' | 'guide';
 
 const NAV_ITEMS: { key: TabKey; label: string; icon: typeof Swords }[] = [
   { key: 'formation', label: '编队与执行', icon: Swords },
@@ -61,6 +63,7 @@ const NAV_ITEMS: { key: TabKey; label: string; icon: typeof Swords }[] = [
   { key: 'optimizer', label: '羁绊配队', icon: Calculator },
   { key: 'tools', label: '小工具', icon: Wrench },
   { key: 'debug', label: '调试与记录', icon: Bug },
+  { key: 'guide', label: '使用须知', icon: BookOpen },
 ];
 
 const EMPTY_RUN: RunStateSnapshot = {
@@ -629,6 +632,7 @@ export default function App() {
                   onClearEvents={() => setEvents([])}
                 />
               )}
+              {tab === 'guide' && <GuideTab />}
             </div>
           )}
         </main>

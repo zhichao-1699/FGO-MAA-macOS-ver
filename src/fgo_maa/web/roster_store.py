@@ -54,6 +54,7 @@ class RosterStore:
         if str(db_path) != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._master_metadata: dict[str, dict[str, Any]] = {}
         self._db = sqlite3.connect(str(db_path), check_same_thread=False)
         with self._lock, self._db:
             self._db.executescript("""
@@ -121,6 +122,21 @@ class RosterStore:
             by_name = {
                 data["name"]: sn for sn, data in records.items() if data.get("name")
             }
+            for sn, meta in self._master_metadata.items():
+                name = str(meta.get("name") or "")
+                target_sn = sn if sn in records else by_name.get(name, sn)
+                if catalog and catalog.servants and target_sn not in records:
+                    continue
+                data = records.setdefault(target_sn, dict(sn=target_sn, name=name or target_sn))
+                data.update(
+                    cost=int(meta.get("cost") or default_servant_cost(meta.get("rarity", 5), sn)),
+                    traits=list(meta.get("traits") or ()),
+                    trait_variants=list(meta.get("trait_variants") or ()),
+                    bond_growth=list(meta.get("bond_growth") or ()),
+                    avatar_url=str(meta.get("avatar_url") or ""),
+                )
+                if not data.get("name"):
+                    data["name"] = name or target_sn
             for sn, name, cost, traits, avatar, variants_json, bond_growth_json in self._db.execute(
                 "SELECT sn, name, cost, traits_json, avatar_url, trait_variants_json, "
                 "bond_growth_json FROM atlas_meta"
@@ -299,21 +315,34 @@ class RosterStore:
             )
         return len(rows)
 
+    def set_master_metadata(self, items: Mapping[str, Mapping[str, Any]]) -> int:
+        """Bind read-only public master metadata in memory without writing it to personal DB."""
+        with self._lock:
+            self._master_metadata = {
+                str(sn): dict(info) for sn, info in items.items() if str(sn)
+            }
+            return len(self._master_metadata)
+
     def atlas_meta_count(self) -> int:
         with self._lock:
-            return self._db.execute("SELECT COUNT(*) FROM atlas_meta").fetchone()[0]
+            db_count = self._db.execute("SELECT COUNT(*) FROM atlas_meta").fetchone()[0]
+            return max(len(self._master_metadata), db_count)
 
     def atlas_variant_count(self) -> int:
         with self._lock:
-            return self._db.execute(
+            mem_count = sum(1 for v in self._master_metadata.values() if v.get("trait_variants"))
+            db_count = self._db.execute(
                 "SELECT COUNT(*) FROM atlas_meta WHERE trait_variants_json != '[]'"
             ).fetchone()[0]
+            return max(mem_count, db_count)
 
     def atlas_bond_growth_count(self) -> int:
         with self._lock:
-            return self._db.execute(
+            mem_count = sum(1 for v in self._master_metadata.values() if v.get("bond_growth"))
+            db_count = self._db.execute(
                 "SELECT COUNT(*) FROM atlas_meta WHERE bond_growth_json != '[]'"
             ).fetchone()[0]
+            return max(mem_count, db_count)
 
 
 def _extract_skill_info(

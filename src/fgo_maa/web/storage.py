@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -71,6 +72,40 @@ class StorageLayout:
     log_dir: Path
 
 
+def resolve_app_bundle_parent(executable: Path | None = None) -> Path | None:
+    """When running inside a macOS `*.app` bundle, return the folder containing the `.app`."""
+    exe = (executable or Path(sys.executable)).resolve()
+    for parent in exe.parents:
+        if parent.suffix == ".app":
+            return parent.parent
+    return None
+
+
+def resolve_default_project_root() -> Path:
+    """Return the read-only framework/assets root for both frozen apps and source checkouts."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        return Path(meipass).resolve()
+    cwd = Path(".").resolve()
+    if (cwd / "assets").is_dir():
+        return cwd
+    return Path(__file__).resolve().parents[3]
+
+
+def _default_user_data_dir(root: Path) -> Path:
+    """Resolve personal user_data dir: beside `.app`, beside `source/`, or under `root`."""
+    if getattr(sys, "frozen", False):
+        bundle_parent = resolve_app_bundle_parent()
+        if bundle_parent is not None:
+            return bundle_parent / "user_data"
+        return Path(sys.executable).resolve().parent / "user_data"
+    if root.name == "source" and (
+        (root.parent / "user_data").is_dir() or (root.parent / "AGENTS.md").is_file()
+    ):
+        return root.parent / "user_data"
+    return root / "user_data"
+
+
 def resolve_storage_layout(
     project_root: Path,
     *,
@@ -93,7 +128,7 @@ def resolve_storage_layout(
     resolved_user = (
         user_data_dir
         if user_data_dir is not None
-        else (Path(env_user) if env_user else root / "user_data")
+        else (Path(env_user) if env_user else _default_user_data_dir(root))
     ).resolve()
 
     resolved_roster = (

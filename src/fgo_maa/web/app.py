@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit
@@ -358,6 +358,9 @@ def create_app(
     runner_factory: Callable[[RunnerConfig], Any] | None = None,
     probe_fn: Callable[[], dict[str, Any]] | None = None,
     atlas_fetcher: Callable[[str], Any] | None = None,
+    auto_shutdown_grace_sec: float | None = None,
+    auto_shutdown_startup_timeout_sec: float = 45.0,
+    on_auto_shutdown: Callable[[], None] | None = None,
 ) -> FastAPI:
     root = (project_root or Path(".")).resolve()
     layout = resolve_storage_layout(
@@ -372,9 +375,13 @@ def create_app(
     )
     migrated_files = migrate_legacy_user_data(layout)
 
-    static_dir = (
-        static_dir if static_dir is not None else Path(__file__).resolve().parent / "static"
-    )
+    if static_dir is None:
+        meipass = getattr(sys, "_MEIPASS", None)
+        frozen_static = Path(meipass) / "fgo_maa" / "web" / "static" if meipass else None
+        if frozen_static is not None and frozen_static.is_dir():
+            static_dir = frozen_static
+        else:
+            static_dir = Path(__file__).resolve().parent / "static"
 
     # Load offline Master DB first (shareable, zero-network);
     # fallback to legacy refs/BBC + data/atlas_cn.
@@ -440,18 +447,10 @@ def create_app(
                     atlas_servants_by_name = {
                         v["name"]: v for v in parsed.values() if v.get("name")
                     }
-                    if atlas_fetcher is None and (
-                        roster_store.atlas_meta_count() == 0
-                        or (
-                            any(v.get("trait_variants") for v in parsed.values())
-                            and roster_store.atlas_variant_count() == 0
-                        )
-                        or (
-                            any(v.get("bond_growth") for v in parsed.values())
-                            and roster_store.atlas_bond_growth_count() == 0
-                        )
-                    ):
-                        roster_store.upsert_atlas_metadata(parsed)
+                    # Bind public master metadata purely in memory so user_data/roster.db
+                    # stays strictly personal-specific with zero duplicated public rows.
+                    if atlas_fetcher is None:
+                        roster_store.set_master_metadata(parsed)
             except Exception:
                 pass
         else:
@@ -575,11 +574,48 @@ def create_app(
         "matched_keyword": "",
     }
 
+    ws_lifecycle = {
+        "active": 0,
+        "had_client": False,
+        "last_disconnect_mono": 0.0,
+        "shutdown_triggered": False,
+    }
+
+    async def _watch_browser_lifecycle() -> None:
+        started_mono = time.monotonic()
+        grace = float(auto_shutdown_grace_sec or 0.0)
+        while not ws_lifecycle["shutdown_triggered"]:
+            await asyncio.sleep(0.35)
+            now = time.monotonic()
+            if ws_lifecycle["active"] > 0:
+                continue
+            if ws_lifecycle["had_client"]:
+                if now - ws_lifecycle["last_disconnect_mono"] >= grace:
+                    ws_lifecycle["shutdown_triggered"] = True
+                    await asyncio.to_thread(coordinator.stop, "hard")
+                    if on_auto_shutdown is not None:
+                        on_auto_shutdown()
+                    return
+            elif now - started_mono >= auto_shutdown_startup_timeout_sec:
+                ws_lifecycle["shutdown_triggered"] = True
+                if on_auto_shutdown is not None:
+                    on_auto_shutdown()
+                return
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        yield
-        await asyncio.to_thread(coordinator.shutdown)
-        roster_store.close()
+        watcher: asyncio.Task[None] | None = None
+        if auto_shutdown_grace_sec is not None and auto_shutdown_grace_sec >= 0:
+            watcher = asyncio.create_task(_watch_browser_lifecycle())
+        try:
+            yield
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
+            await asyncio.to_thread(coordinator.shutdown)
+            roster_store.close()
 
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(_LocalOnly)
@@ -589,6 +625,7 @@ def create_app(
     app.state.roster = roster_store
     app.state.catalog = catalog
     app.state.storage = layout
+    app.state.ws_lifecycle = ws_lifecycle
 
     def summary() -> dict[str, Any]:
         db_path = layout.telemetry_db
@@ -1632,6 +1669,8 @@ def create_app(
     @app.websocket("/ws/events")
     async def stream(websocket: WebSocket):
         await websocket.accept()
+        ws_lifecycle["active"] += 1
+        ws_lifecycle["had_client"] = True
         queue = coordinator.subscribe(asyncio.get_running_loop())
 
         async def send_events(last_seq: int):
@@ -1662,6 +1701,9 @@ def create_app(
             pass
         finally:
             coordinator.unsubscribe(queue)
+            ws_lifecycle["active"] = max(0, ws_lifecycle["active"] - 1)
+            if ws_lifecycle["active"] == 0:
+                ws_lifecycle["last_disconnect_mono"] = time.monotonic()
 
     if static_dir.is_dir() and (static_dir / "index.html").is_file():
         if (static_dir / "assets").is_dir():
