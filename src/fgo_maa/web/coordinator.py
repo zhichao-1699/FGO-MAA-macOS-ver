@@ -178,6 +178,7 @@ def build_runner_config(
         storm_pod_mode=rs.storm_pod_mode,
         max_storm_pods=rs.max_storm_pods,
         bond_guard=BondGuardConfig(
+            stop_on_max_bond=rs.stop_on_max_bond,
             stop_on_bond_9=rs.stop_on_bond_9,
             bond_9_min_next_exp=rs.bond_9_min_next_exp,
             ignore_slots=rs.ignore_bond_slots,

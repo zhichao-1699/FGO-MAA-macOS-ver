@@ -585,6 +585,8 @@ def _ensure_game_launched(
         f"Auto-launch: entered_home={result.entered_home} | reason={result.reason} | "
         f"taps={result.taps_sent} | confirms={result.confirmations_clicked}"
     )
+    if not result.entered_home:
+        raise RuntimeError(f"Auto-launch did not reach FGO home screen: {result.reason}")
     return ctrl, picked
 
 
@@ -648,6 +650,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         bond_guard = BondGuardConfig(
             enabled=True,
+            stop_on_max_bond=bool(args.stop_on_max_bond),
             stop_on_bond_9=args.stop_on_bond_9,
             bond_9_min_next_exp=args.bond_9_min_next_exp,
             ignore_slots=ignored,

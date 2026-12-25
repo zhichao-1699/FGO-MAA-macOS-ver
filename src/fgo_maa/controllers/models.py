@@ -118,12 +118,11 @@ def select_fgo_window(
                 return item
         return None
 
-    # Prefer windows with authentic FGO bundle IDs or PlayTools endpoints.
-    # Never match unrelated desktop apps (browsers/IDEs/terminals) whose title merely mentions FGO.
+    # Require explicit FGO identity (authentic FGO bundle ID or FGO title keywords).
+    # Never fall back to unrelated PlayCover games or desktop apps.
     fgo_bundle_hints = (
         "com.bilibili.fatego",
         "com.aniplex.fategrandorder",
-        "io.playcover.",
     )
     scored: list[tuple[int, DiscoveredTarget]] = []
     for item in candidates:
@@ -138,7 +137,7 @@ def select_fgo_window(
             scored.append((3, item))
         elif is_fgo_bundle:
             scored.append((2, item))
-        elif has_addr:
+        elif fgo_hit and "playcover" in bundle_lower:
             scored.append((1, item))
 
     if not scored:

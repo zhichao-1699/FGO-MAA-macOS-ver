@@ -534,6 +534,7 @@ class FgoM2BattleTurnAction(CustomAction):
         return True
 
     def _execute_action(self, context: Context, action) -> AttackAction | None:
+        self._action_failed = False
         if self._stopping(context):
             return None
         if isinstance(action, TargetEnemyAction):
@@ -542,7 +543,8 @@ class FgoM2BattleTurnAction(CustomAction):
                 if (action.six_enemy_layout or action.enemy > 3)
                 else BattleCoords720p.ENEMY_TARGETS
             )
-            self._tap(context, coords[action.enemy])
+            if not self._tap(context, coords[action.enemy]):
+                self._action_failed = True
             return None
 
         if isinstance(action, ServantSkillAction):
@@ -555,9 +557,11 @@ class FgoM2BattleTurnAction(CustomAction):
                     return None
             pos = BattleCoords720p.SERVANT_SKILLS[(action.servant, action.skill)]
             if not self._tap(context, pos):
+                self._action_failed = True
                 return None
             if self._session.state.skill_confirmation:
                 if not self._tap(context, BattleCoords720p.SKILL_CONFIRM_OK):
+                    self._action_failed = True
                     return None
             else:
                 self._maybe_disable_skill_confirmation(context, pos)
@@ -565,9 +569,11 @@ class FgoM2BattleTurnAction(CustomAction):
                 return None
             for target in action.targets:
                 if not self._click_target(context, target):
+                    self._action_failed = True
                     return None
             if not self._session.no_speedup_tap:
                 if not self._tap(context, BattleCoords720p.SPEEDUP_DISMISS):
+                    self._action_failed = True
                     return None
             if not self._wait_idle(context) and self._stopping(context):
                 return None
@@ -586,12 +592,15 @@ class FgoM2BattleTurnAction(CustomAction):
                 ):
                     return None
             if not self._tap(context, BattleCoords720p.MASTER_SKILL_TOGGLE):
+                self._action_failed = True
                 return None
             m_pos = BattleCoords720p.MASTER_SKILLS[action.skill]
             if not self._tap(context, m_pos):
+                self._action_failed = True
                 return None
             if self._session.state.skill_confirmation:
                 if not self._tap(context, BattleCoords720p.SKILL_CONFIRM_OK):
+                    self._action_failed = True
                     return None
             else:
                 self._maybe_disable_skill_confirmation(
@@ -601,26 +610,34 @@ class FgoM2BattleTurnAction(CustomAction):
                 return None
             if action.target is not None:
                 if not self._click_target(context, action.target):
+                    self._action_failed = True
                     return None
             if not self._session.no_speedup_tap:
                 if not self._tap(context, BattleCoords720p.SPEEDUP_DISMISS):
+                    self._action_failed = True
                     return None
             self._wait_idle(context)
             return None
 
         if isinstance(action, OrderChangeAction):
             if not self._tap(context, BattleCoords720p.MASTER_SKILL_TOGGLE):
+                self._action_failed = True
                 return None
             if not self._tap(context, BattleCoords720p.MASTER_SKILLS[3]):
+                self._action_failed = True
                 return None
             if self._session.state.skill_confirmation:
                 if not self._tap(context, BattleCoords720p.SKILL_CONFIRM_OK):
+                    self._action_failed = True
                     return None
             if not self._tap(context, BattleCoords720p.ORDER_CHANGE_STARTING[action.starting]):
+                self._action_failed = True
                 return None
             if not self._tap(context, BattleCoords720p.ORDER_CHANGE_SUB[action.sub]):
+                self._action_failed = True
                 return None
             if not self._tap(context, BattleCoords720p.ORDER_CHANGE_CONFIRM):
+                self._action_failed = True
                 return None
             if not self._wait_idle(
                 context, timeout_sec=max(self._session.idle_wait_timeout_sec, 20.0)
@@ -633,6 +650,7 @@ class FgoM2BattleTurnAction(CustomAction):
 
         if isinstance(action, CommandSpellAction):
             if not self._tap(context, BattleCoords720p.COMMAND_SPELL_TOGGLE):
+                self._action_failed = True
                 return None
             spell_pos = {
                 CommandSpellEffect.HEAL: BattleCoords720p.COMMAND_SPELL_HEAL,
@@ -640,9 +658,11 @@ class FgoM2BattleTurnAction(CustomAction):
                 CommandSpellEffect.REVIVE: BattleCoords720p.COMMAND_SPELL_REVIVE,
             }[action.effect]
             if not self._tap(context, spell_pos):
+                self._action_failed = True
                 return None
             if action.target is not None:
                 if not self._click_target(context, action.target):
+                    self._action_failed = True
                     return None
             self._wait_idle(context)
             return None
@@ -685,7 +705,7 @@ class FgoM2BattleTurnAction(CustomAction):
             if self._stopping(context):
                 return CustomAction.RunResult(success=False)
             atk = self._execute_action(context, action)
-            if self._stopping(context):
+            if self._stopping(context) or self._action_failed:
                 return CustomAction.RunResult(success=False)
             if atk is not None:
                 pending_attack = atk if pending_attack is None else pending_attack.merge(atk)
@@ -729,7 +749,7 @@ class FgoM2BattleTurnAction(CustomAction):
                 if self._stopping(context):
                     return CustomAction.RunResult(success=False)
                 atk = self._execute_action(context, action)
-                if self._stopping(context):
+                if self._stopping(context) or self._action_failed:
                     return CustomAction.RunResult(success=False)
                 if atk is not None:
                     pending_attack = atk if pending_attack is None else pending_attack.merge(atk)

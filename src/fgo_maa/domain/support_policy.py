@@ -296,6 +296,7 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
             and row.grand_bond_ce_effect is not policy.grand_bond_ce_effect
         )
         or (policy.require_both_normal_and_reward_ce and not row.is_grand)
+        or ((policy.grand_normal_ces or policy.grand_reward_ces) and not row.is_grand)
     ):
         return False
     if row.is_grand:

@@ -69,6 +69,7 @@ int main(int argc, const char *argv[]) {
 
 
 VISION_OCR_SOURCE = _VISION_SOURCE
+_COMPILE_LOCK = threading.Lock()
 
 
 def _resolve_bundled_ocr_binary() -> Path | None:
@@ -112,35 +113,38 @@ class AppleVisionOcrEngine:
             return self._binary
         digest = hashlib.sha256(_VISION_SOURCE.encode("utf-8")).hexdigest()[:12]
         cached_binary = Path(tempfile.gettempdir()) / f"fgo-maa-vision-ocr-{digest}"
-        if cached_binary.is_file() and os.access(cached_binary, os.X_OK):
-            self._binary = cached_binary
-            return self._binary
-        with tempfile.TemporaryDirectory(prefix="fgo-vision-build-") as tmp_dir:
-            directory = Path(tmp_dir)
-            source = directory / "ocr.m"
-            source.write_text(_VISION_SOURCE, encoding="utf-8")
-            staged = directory / "ocr"
-            subprocess.run(
-                [
-                    "clang",
-                    "-O2",
-                    "-fobjc-arc",
-                    "-framework",
-                    "Foundation",
-                    "-framework",
-                    "Vision",
-                    str(source),
-                    "-o",
-                    str(staged),
-                ],
-                capture_output=True,
-                check=True,
-                timeout=60,
-            )
-            tmp_target = cached_binary.with_suffix(f".tmp.{os.getpid()}")
-            tmp_target.write_bytes(staged.read_bytes())
-            tmp_target.chmod(0o755)
-            os.replace(tmp_target, cached_binary)
+        with _COMPILE_LOCK:
+            if cached_binary.is_file() and os.access(cached_binary, os.X_OK):
+                self._binary = cached_binary
+                return self._binary
+            with tempfile.TemporaryDirectory(prefix="fgo-vision-build-") as tmp_dir:
+                directory = Path(tmp_dir)
+                source = directory / "ocr.m"
+                source.write_text(_VISION_SOURCE, encoding="utf-8")
+                staged = directory / "ocr"
+                subprocess.run(
+                    [
+                        "clang",
+                        "-O2",
+                        "-fobjc-arc",
+                        "-framework",
+                        "Foundation",
+                        "-framework",
+                        "Vision",
+                        str(source),
+                        "-o",
+                        str(staged),
+                    ],
+                    capture_output=True,
+                    check=True,
+                    timeout=60,
+                )
+                tmp_target = cached_binary.with_suffix(
+                    f".tmp.{os.getpid()}.{threading.get_ident()}"
+                )
+                tmp_target.write_bytes(staged.read_bytes())
+                tmp_target.chmod(0o755)
+                os.replace(tmp_target, cached_binary)
         self._binary = cached_binary
         return self._binary
 

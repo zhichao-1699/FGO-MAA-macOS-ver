@@ -15,7 +15,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import {
   GRAND_CLASS_GROUPS,
@@ -386,19 +386,42 @@ export function BondOptimizerTab({ preset, onApplyTeamToHome, onNotify }: Props)
     });
   }, [mode, grandClassGroup, draftSlots, servantBySn]);
 
-  const updateBondCeItem = async (
+  const pendingBondCesRef = useRef<BondCeCatalogItem[] | null>(null);
+  const savingBondCesRef = useRef<Promise<void> | null>(null);
+
+  const flushBondCeSaves = async () => {
+    if (savingBondCesRef.current) return;
+    const run = (async () => {
+      while (pendingBondCesRef.current) {
+        const snapshot = pendingBondCesRef.current;
+        pendingBondCesRef.current = null;
+        try {
+          await api.saveBondCes(
+            snapshot.map((c) => ({ ce_id: c.id, owned: c.owned, mlb: c.mlb, count: c.count }))
+          );
+        } catch (err) {
+          onNotify(`保存礼装库失败：${err instanceof Error ? err.message : String(err)}`, true);
+        }
+      }
+    })();
+    savingBondCesRef.current = run;
+    try {
+      await run;
+    } finally {
+      savingBondCesRef.current = null;
+    }
+  };
+
+  const updateBondCeItem = (
     id: string,
     patch: Partial<{ owned: boolean; mlb: boolean; count: number }>
   ) => {
-    const next = bondCes.map((c) => (c.id === id ? { ...c, ...patch } : c));
-    setBondCes(next);
-    try {
-      await api.saveBondCes(
-        next.map((c) => ({ ce_id: c.id, owned: c.owned, mlb: c.mlb, count: c.count }))
-      );
-    } catch (err) {
-      onNotify(`保存礼装库失败：${err instanceof Error ? err.message : String(err)}`, true);
-    }
+    setBondCes((prev) => {
+      const next = prev.map((c) => (c.id === id ? { ...c, ...patch } : c));
+      pendingBondCesRef.current = next;
+      void flushBondCeSaves();
+      return next;
+    });
   };
 
   const handlePickerSelect = (item: ServantCatalogItem) => {

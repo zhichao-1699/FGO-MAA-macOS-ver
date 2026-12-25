@@ -185,6 +185,61 @@ class RosterStore:
             self._db.executemany("INSERT OR REPLACE INTO owned_servants VALUES (?, ?, ?)", rows)
         return len(rows)
 
+    def replace_servants_atomic(
+        self,
+        records: Sequence[OwnedServantRecord],
+        *,
+        clear_existing: bool = False,
+        catalog: GameDataCatalog | None = None,
+        bond_ces: Sequence[OwnedBondCe] | None = None,
+    ) -> tuple[int, int, int]:
+        """Atomically import servants (+ optional bond CEs) in a single SQLite transaction.
+
+        Returns `(cleared_count, purged_legacy_count, upserted_count)`. Any exception rolls
+        back the entire transaction so an overwrite import can never leave an empty roster.
+        """
+        stamp = _now()
+        rows = [
+            (s.sn, s.model_copy(update={"updated_at": stamp}).model_dump_json(), stamp)
+            for s in records
+        ]
+        ce_rows = (
+            [(item.ce_id, int(item.owned), int(item.mlb), item.count) for item in bond_ces]
+            if bond_ces
+            else None
+        )
+        valid_sns = (
+            {s.sn for s in catalog.servants if s.sn}
+            if (catalog and catalog.servants)
+            else set()
+        )
+        should_purge_legacy = bool(valid_sns) and not any(
+            sn.isdigit() and int(sn) < 1000 for sn in valid_sns
+        )
+        with self._lock, self._db:
+            cleared = 0
+            if clear_existing:
+                cleared = self._db.execute("SELECT COUNT(*) FROM owned_servants").fetchone()[0]
+                self._db.execute("DELETE FROM owned_servants")
+            purged = 0
+            if should_purge_legacy:
+                ghost_sns = [
+                    row[0]
+                    for row in self._db.execute("SELECT sn FROM owned_servants").fetchall()
+                    if row[0].isdigit() and int(row[0]) < 1000 and row[0] not in valid_sns
+                ]
+                if ghost_sns:
+                    self._db.executemany(
+                        "DELETE FROM owned_servants WHERE sn = ?", [(sn,) for sn in ghost_sns]
+                    )
+                    purged = len(ghost_sns)
+            self._db.executemany("INSERT OR REPLACE INTO owned_servants VALUES (?, ?, ?)", rows)
+            if ce_rows:
+                self._db.executemany(
+                    "INSERT OR REPLACE INTO owned_bond_ces VALUES (?, ?, ?, ?)", ce_rows
+                )
+        return cleared, purged, len(rows)
+
     def purge_legacy_collection_no_rows(self, catalog: GameDataCatalog | None) -> int:
         """Delete ghost rows keyed by bare collection_no ('1'..'999') instead of real sn."""
         if not catalog or not catalog.servants:
@@ -242,10 +297,29 @@ class RosterStore:
             record = self.get_servant(sn, catalog)
             if record is None:
                 return None
+            new_level = min(15, record.bond_level + delta)
+            new_limit = (
+                max(record.bond_limit, new_level, 10)
+                if new_level > record.bond_limit
+                else record.bond_limit
+            )
+            new_capped = (new_level >= 10 and new_level >= new_limit) or (
+                record.bond_capped and delta == 0
+            )
+            if delta > 0:
+                if record.bond_growth and new_level < len(record.bond_growth):
+                    new_points = int(record.bond_growth[new_level])
+                else:
+                    new_points = 0
+            else:
+                new_points = record.bond_points
             return self.upsert_servant(
                 record.model_copy(
                     update={
-                        "bond_level": min(15, record.bond_level + delta),
+                        "bond_level": new_level,
+                        "bond_limit": new_limit,
+                        "bond_capped": new_capped,
+                        "bond_points": new_points,
                         "owned": record.owned if exists else True,
                     }
                 )
@@ -620,6 +694,7 @@ def sync_atlas_cn_metadata(
     url: str = ATLAS_CN_NICE_SERVANT_URL,
     fetcher: Callable[[str], Any] | None = None,
     timeout_sec: float = 30.0,
+    persist_to_personal_db: bool = True,
 ) -> dict[str, Any]:
     if fetcher is not None:
         raw = fetcher(url)
@@ -627,7 +702,10 @@ def sync_atlas_cn_metadata(
         with urlopen(url, timeout=timeout_sec) as response:
             raw = json.load(response)
     parsed = parse_atlas_nice_servants(raw)
-    count = store.upsert_atlas_metadata(parsed)
+    if persist_to_personal_db:
+        count = store.upsert_atlas_metadata(parsed)
+    else:
+        count = store.set_master_metadata(parsed)
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")

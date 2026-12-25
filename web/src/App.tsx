@@ -96,10 +96,15 @@ export default function App() {
     return NAV_ITEMS.some((i) => i.key === saved) ? (saved as TabKey) : 'formation';
   });
   const [presets, setPresets] = useState<PresetConfig[]>([]);
-  const [activePreset, setActivePreset] = useState<PresetConfig>(() => {
-    const draft = loadPersisted<PresetConfig | null>(APP_PRESET_KEY, null);
-    return draft && typeof draft === 'object' && draft.id ? normalizePreset(draft) : createDefaultPreset();
-  });
+  const initialSavedDraftRef = useRef<PresetConfig | null>(
+    (() => {
+      const draft = loadPersisted<PresetConfig | null>(APP_PRESET_KEY, null);
+      return draft && typeof draft === 'object' && draft.id ? normalizePreset(draft) : null;
+    })()
+  );
+  const [activePreset, setActivePreset] = useState<PresetConfig>(
+    () => initialSavedDraftRef.current ?? createDefaultPreset()
+  );
   const hydratedFromServerRef = useRef(false);
   const [runSettings, setRunSettings] = useState<RunSettings>(createDefaultRunSettings);
   const [confirmDialog, setConfirmDialog] = useState<{
@@ -145,6 +150,10 @@ export default function App() {
   }, [tab]);
 
   useEffect(() => {
+    // Do not persist the synthetic default draft before initial server preset hydration.
+    if (!hydratedFromServerRef.current && initialSavedDraftRef.current === null) {
+      return;
+    }
     savePersisted(APP_PRESET_KEY, activePreset);
   }, [activePreset]);
 
@@ -193,9 +202,8 @@ export default function App() {
       if (!hydratedFromServerRef.current && normalizedPresets.length > 0) {
         hydratedFromServerRef.current = true;
         setActivePreset((prev) => {
-          const savedDraft = loadPersisted<PresetConfig | null>(APP_PRESET_KEY, null);
-          if (savedDraft && savedDraft.id) {
-            return normalizePreset(savedDraft);
+          if (initialSavedDraftRef.current) {
+            return initialSavedDraftRef.current;
           }
           const matched = normalizedPresets.find((p) => p.id === prev.id);
           return matched ?? (prev.updated_at ? prev : normalizedPresets[0]);
@@ -534,6 +542,7 @@ export default function App() {
           <button
             type="button"
             disabled={
+              isRunBusy ||
               launchStatus.status === 'launching' ||
               launchStatus.status === 'waiting_window' ||
               launchStatus.status === 'advancing_boot'

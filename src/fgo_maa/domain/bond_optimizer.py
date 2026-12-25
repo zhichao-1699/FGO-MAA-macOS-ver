@@ -775,28 +775,23 @@ def _assign_ces_general_bnb(
             return
         ranked = suffix[pos]
         bound = sum(x[2] for x in ranked[:total_rem])
-        if free_rem > 0:
-            free_gain = sum(x[2] for x in ranked[:free_rem])
-            paid_candidates = sorted(
-                ranked[free_rem:],
-                key=lambda x: -(x[2] / pool[x[0]][0].cost)
-                if pool[x[0]][0].cost
-                else float("-inf"),
-            )
-        else:
-            free_gain = 0.0
-            paid_candidates = suffix_ratio[pos]
-        money = budget - cost
-        fractional = free_gain
-        if paid_rem > 0:
-            for index, _, gain in paid_candidates:
-                price = pool[index][0].cost
-                if not price:
-                    fractional += gain
-                elif money > 0:
-                    fraction = min(1.0, money / price)
-                    fractional += fraction * gain
-                    money -= fraction * price
+        # Provably valid relaxation: any assignment of <= free_rem items to 0-cost slots
+        # saves at most the sum of the `free_rem` highest costs among remaining candidates.
+        top_free_cost = (
+            sum(sorted((pool[x[0]][0].cost for x in ranked), reverse=True)[:free_rem])
+            if free_rem > 0
+            else 0
+        )
+        money = float((budget - cost) + top_free_cost)
+        fractional = 0.0
+        for index, _, gain in suffix_ratio[pos]:
+            price = pool[index][0].cost
+            if not price:
+                fractional += gain
+            elif money > 0:
+                fraction = min(1.0, money / price)
+                fractional += fraction * gain
+                money -= fraction * price
         upper = int(unrounded + min(bound, fractional) + size + 1e-8)
         if upper < best[0] or (upper == best[0] and cost >= best[1]):
             return
@@ -1223,21 +1218,26 @@ def optimize_bond_teams(
                 own_gains.append((g, item[0].cost))
         own_gains.sort(key=lambda x: -x[0])
         slot_bound = sum(g for g, _ in own_gains[: free_slots + paid_slots])
-        free_gain = sum(g for g, _ in own_gains[:free_slots])
-        cost_bound = free_gain
-        if paid_slots > 0:
-            rem_budget = float(budget)
-            for g, price in sorted(
-                own_gains[free_slots:],
-                key=lambda x: x[0] / x[1] if x[1] else float("inf"),
-                reverse=True,
-            ):
-                if not price:
-                    cost_bound += g
-                elif rem_budget > 0:
-                    frac = min(1.0, rem_budget / price)
-                    cost_bound += g * frac
-                    rem_budget -= price * frac
+        # Provably valid relaxation: placing <= free_slots items in 0-cost Grand reward slots
+        # saves at most the sum of the `free_slots` largest CE costs in the candidate pool.
+        top_free_cost = (
+            sum(sorted((price for _, price in own_gains), reverse=True)[:free_slots])
+            if free_slots > 0
+            else 0
+        )
+        rem_budget = float(budget + top_free_cost)
+        cost_bound = 0.0
+        for g, price in sorted(
+            own_gains,
+            key=lambda x: x[0] / x[1] if x[1] else float("inf"),
+            reverse=True,
+        ):
+            if not price:
+                cost_bound += g
+            elif rem_budget > 0:
+                frac = min(1.0, rem_budget / price)
+                cost_bound += g * frac
+                rem_budget -= price * frac
         return int(cur_sum + sup_ub + min(slot_bound, cost_bound) + len(team) + 1e-8)
 
     def score_concrete_team(

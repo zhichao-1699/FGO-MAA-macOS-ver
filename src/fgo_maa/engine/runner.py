@@ -169,7 +169,10 @@ def connect_live_controller(
         window_id is None or (mode is ControllerMode.HYBRID and not playtools_address)
     ):
         targets = discover_playcover_windows()
-        picked = select_fgo_window(targets, keyword=window_keyword)
+        if window_id is not None:
+            picked = next((t for t in targets if t.window_id == window_id), None)
+        else:
+            picked = select_fgo_window(targets, keyword=window_keyword)
         if picked is not None:
             window_id = window_id if window_id is not None else picked.window_id
             playtools_address = playtools_address or picked.playtools_address
@@ -316,7 +319,9 @@ class _M4PartyStartAction(CustomAction):
             return ok
 
         armed = self._teapot.ensure_party_toggles(screencap_fn=_screencap, click_fn=_click)
-        if _runner_is_stopping(context, self._stop_event):
+        if _runner_is_stopping(context, self._stop_event) or self._teapot.last_disable_failed:
+            if self._teapot.last_disable_failed:
+                logger.error("Aborting quest start: failed to disable teapot/storm pod toggle.")
             return CustomAction.RunResult(success=False)
 
         self._hook_bus.emit(
@@ -480,6 +485,11 @@ class _M1RepeatQuotaAction(CustomAction):
                 self._teapot_hook.ensure_repeat_toggles(
                     ctrl.cached_image, click_fn=_click_toggle
                 )
+                if self._teapot_hook.last_disable_failed:
+                    logger.error(
+                        "Aborting repeat quest: failed to disable teapot/storm pod toggle."
+                    )
+                    return CustomAction.RunResult(success=False)
 
         if _runner_is_stopping(context, self._stop_event):
             return CustomAction.RunResult(success=False)
@@ -667,10 +677,16 @@ class FgoRunner:
         if self.config.drop_stop is not None and self.config.drop_stop.enabled:
             loaded_drops: dict[str, np.ndarray] = {}
             for name, path in self.config.drop_templates.items():
-                if path.is_file():
-                    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
-                    if img is not None:
-                        loaded_drops[name] = img
+                if not path.is_file():
+                    raise FileNotFoundError(
+                        f"Drop-stop template for {name!r} not found at {path}"
+                    )
+                img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+                if img is None:
+                    raise ValueError(
+                        f"Drop-stop template for {name!r} could not be decoded: {path}"
+                    )
+                loaded_drops[name] = img
             self.drop_stop_hook = DropStopHook(self.config.drop_stop, templates=loaded_drops)
             self.hook_bus.register(self.drop_stop_hook)
 

@@ -19,6 +19,7 @@ class SkillTargetKind(StrEnum):
     SINGLE_ALLY = "single_ally"
     ORDER_CHANGE = "order_change"
     SPECIAL = "special"
+    UNKNOWN = "unknown"
 
 
 # Official FGO Grand Duel (冠位研钻战) Extra class groupings:
@@ -333,8 +334,9 @@ class GameDataCatalog:
                             skill_names=tuple(entry.get("skill_names") or ()),
                             skill_target_kinds=tuple(
                                 SkillTargetKind(k)
-                                for k in (entry.get("skill_target_kinds") or ())
                                 if k in {m.value for m in SkillTargetKind}
+                                else SkillTargetKind.UNKNOWN
+                                for k in (entry.get("skill_target_kinds") or ())
                             ),
                             aliases=tuple(entry.get("aliases") or ()),
                         )
@@ -353,8 +355,9 @@ class GameDataCatalog:
                             skill_names=tuple(entry.get("skill_names") or ()),
                             skill_target_kinds=tuple(
                                 SkillTargetKind(k)
-                                for k in (entry.get("skill_target_kinds") or ())
                                 if k in {m.value for m in SkillTargetKind}
+                                else SkillTargetKind.UNKNOWN
+                                for k in (entry.get("skill_target_kinds") or ())
                             ),
                         )
                     )

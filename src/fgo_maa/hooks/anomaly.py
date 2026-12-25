@@ -168,11 +168,16 @@ class AnomalyGuard:
             return ""
         if self.config.screenshot_dir is None:
             return ""
-        self.config.screenshot_dir.mkdir(parents=True, exist_ok=True)
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        path = self.config.screenshot_dir / f"anomaly_{kind.value}_{ts}.png"
-        cv2.imwrite(str(path), frame_bgr)
-        return str(path)
+        try:
+            self.config.screenshot_dir.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            path = self.config.screenshot_dir / f"anomaly_{kind.value}_{ts}.png"
+            if not cv2.imwrite(str(path), frame_bgr):
+                return ""
+            return str(path)
+        except Exception:
+            # Never allow evidence write errors to prevent anomaly stop signaling.
+            return ""
 
     def _trip(
         self,

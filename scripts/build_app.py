@@ -215,8 +215,23 @@ def build_app(
     )
 
     target_app = (output_app or _default_output_app(src_root)).resolve()
+    # Safety guard: refuse deleting anything that is not a `.app` bundle or is a protected root.
+    if target_app.suffix != ".app" or target_app.name == ".app":
+        raise ValueError(f"Refusing non-.app output target: {target_app}")
+    protected = {
+        Path("/").resolve(),
+        Path.home().resolve(),
+        src_root.resolve(),
+        src_root.resolve().parent,
+        (src_root.resolve().parent / "user_data"),
+        (src_root.resolve() / "user_data"),
+    }
+    if target_app in protected or target_app in src_root.resolve().parents:
+        raise ValueError(f"Refusing protected output path: {target_app}")
     target_app.parent.mkdir(parents=True, exist_ok=True)
     if target_app.exists():
+        if not target_app.is_dir():
+            raise ValueError(f"Expected existing target to be a .app directory: {target_app}")
         shutil.rmtree(target_app)
     shutil.move(str(built_app), str(target_app))
     print(f"[4/4] Ready: {target_app}")

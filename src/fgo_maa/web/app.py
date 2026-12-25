@@ -565,6 +565,7 @@ def create_app(
     )
 
     launch_lock = threading.Lock()
+    launch_stop_event = threading.Event()
     launch_state: dict[str, Any] = {
         "status": "idle",
         "message": "",
@@ -614,6 +615,7 @@ def create_app(
                 watcher.cancel()
                 with suppress(asyncio.CancelledError):
                     await watcher
+            launch_stop_event.set()
             await asyncio.to_thread(coordinator.shutdown)
             roster_store.close()
 
@@ -700,6 +702,8 @@ def create_app(
 
     @app.post("/api/run/stop")
     def stop(req: RunStopRequest):
+        if req.mode == "hard":
+            launch_stop_event.set()
         return coordinator.stop(req.mode)
 
     @app.post("/api/plans/import")
@@ -1294,9 +1298,12 @@ def create_app(
 
     @app.post("/api/device/launch-game")
     def trigger_launch_game():
+        if coordinator.get_state().state != "idle":
+            raise HTTPException(409, "自动刷本运行中，请先停止当前任务再启动游戏")
         with launch_lock:
             if launch_state["status"] in ("launching", "waiting_window", "advancing_boot"):
                 return dict(launch_state)
+            launch_stop_event.clear()
             launch_state.update(
                 status="launching",
                 message="正在启动 PlayCover 国服 FGO...",
@@ -1310,6 +1317,8 @@ def create_app(
             try:
                 _ensure_macos_display_init()
                 target = select_fgo_window(discover_playcover_windows())
+                if launch_stop_event.is_set() or coordinator.get_state().state != "idle":
+                    raise RuntimeError("启动流程已取消")
                 if target is None or not target.playtools_address:
                     if not launch_playcover_app("com.bilibili.fatego"):
                         raise RuntimeError("拉起 PlayCover FGO 失败，请确认已安装国服 FGO")
@@ -1319,10 +1328,13 @@ def create_app(
                             message="已拉起游戏，等待 PlayTools 就绪...",
                         )
                     target = wait_for_fgo_window(timeout_sec=45.0, poll_interval_sec=1.5)
+                if launch_stop_event.is_set() or coordinator.get_state().state != "idle":
+                    raise RuntimeError("启动流程已取消")
                 if target is None or not target.playtools_address:
                     raise RuntimeError("未检测到 PlayCover FGO 窗口或 PlayTools 地址")
 
-                time.sleep(1.5)
+                if launch_stop_event.wait(1.5):
+                    raise RuntimeError("启动流程已取消")
                 with launch_lock:
                     launch_state.update(
                         status="advancing_boot",
@@ -1335,18 +1347,30 @@ def create_app(
                     uuid=target.bundle_id,
                 )
 
+                def _check_cancel() -> None:
+                    if launch_stop_event.is_set() or coordinator.get_state().state != "idle":
+                        raise RuntimeError("启动流程已取消")
+
                 def _cap():
+                    _check_cancel()
                     if ctrl.post_screencap().wait().succeeded:
                         return ctrl.cached_image
                     return None
 
                 def _clk(x: int, y: int) -> bool:
+                    _check_cancel()
                     return bool(ctrl.post_click(x, y).wait().succeeded)
+
+                def _sleep(sec: float) -> None:
+                    if launch_stop_event.wait(sec):
+                        raise RuntimeError("启动流程已取消")
+                    _check_cancel()
 
                 res = advance_boot_to_home(
                     screencap_fn=_cap,
                     click_fn=_clk,
                     config=LaunchConfig(enter_home_timeout_sec=120.0, poll_interval_sec=2.0),
+                    sleeper=_sleep,
                 )
                 with launch_lock:
                     launch_state.update(
@@ -1413,12 +1437,7 @@ def create_app(
             parsed = parse_chaldea_roster_json(req.data, catalog=catalog)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        cleared = 0
-        if req.mode == "overwrite":
-            cleared = roster_store.clear_servants()
-        purged = roster_store.purge_legacy_collection_no_rows(catalog)
-        count = roster_store.bulk_upsert_servants(parsed)
-        bond_ces_imported = 0
+        parsed_ces: list[OwnedBondCe] = []
         if isinstance(req.data, dict):
             cno_by_atlas_id = {
                 int(e["id"]): int(e["collection_no"])
@@ -1426,9 +1445,13 @@ def create_app(
                 if e.get("id") and e.get("collection_no")
             }
             parsed_ces = parse_chaldea_bond_ces_json(req.data, cno_by_atlas_id)
-            if parsed_ces:
-                roster_store.save_bond_ces(parsed_ces)
-                bond_ces_imported = sum(1 for ce in parsed_ces if ce.owned)
+        cleared, purged, count = roster_store.replace_servants_atomic(
+            parsed,
+            clear_existing=(req.mode == "overwrite"),
+            catalog=catalog,
+            bond_ces=parsed_ces or None,
+        )
+        bond_ces_imported = sum(1 for ce in parsed_ces if ce.owned)
         return {
             "imported": count,
             "owned_count": sum(1 for item in parsed if item.owned),
@@ -1467,15 +1490,13 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
-        cleared = 0
-        if effective_mode == "overwrite":
-            cleared = roster_store.clear_servants()
-        purged = roster_store.purge_legacy_collection_no_rows(catalog)
-        count = roster_store.bulk_upsert_servants(parsed_svts)
-        bond_ces_imported = 0
-        if parsed_ces:
-            roster_store.save_bond_ces(parsed_ces)
-            bond_ces_imported = sum(1 for ce in parsed_ces if ce.owned)
+        cleared, purged, count = roster_store.replace_servants_atomic(
+            parsed_svts,
+            clear_existing=(effective_mode == "overwrite"),
+            catalog=catalog,
+            bond_ces=parsed_ces or None,
+        )
+        bond_ces_imported = sum(1 for ce in parsed_ces if ce.owned)
         return {
             "imported": count,
             "owned_count": sum(1 for item in parsed_svts if item.owned),
@@ -1538,12 +1559,22 @@ def create_app(
     @app.post("/api/catalog/sync-atlas")
     def sync_atlas():
         try:
+            is_frozen_bundle = getattr(sys, "frozen", False) and (
+                ".app" in layout.master_db_dir.parts
+                or any(p.endswith(".app") for p in layout.master_db_dir.parts)
+            )
+            cache_target = (
+                (atlas_dir / "nice_servant.json")
+                if (atlas_fetcher is None and not is_frozen_bundle)
+                else None
+            )
             res = sync_atlas_cn_metadata(
                 roster_store,
-                cache_path=(atlas_dir / "nice_servant.json") if atlas_fetcher is None else None,
+                cache_path=cache_target,
                 fetcher=atlas_fetcher,
+                persist_to_personal_db=False,
             )
-            if atlas_fetcher is None:
+            if atlas_fetcher is None and not is_frozen_bundle:
                 build_master_database(
                     atlas_dir=atlas_dir,
                     output_dir=layout.master_db_dir,

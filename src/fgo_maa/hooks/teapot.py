@@ -218,6 +218,7 @@ class TeapotHook:
         self.storm_pods_used = 0
         self.current_run_armed = False
         self.current_run_storm_pod_armed = False
+        self.last_disable_failed = False
 
     @classmethod
     def from_outer_dir(
@@ -291,7 +292,9 @@ class TeapotHook:
             return True
         if detection.is_on and detection.click_point is not None:
             logger.info("Disabling %s at %s", label, detection.click_point)
-            click_fn(*detection.click_point)
+            if not click_fn(*detection.click_point):
+                logger.error("Failed to click-disable %s at %s", label, detection.click_point)
+                self.last_disable_failed = True
         return False
 
     def ensure_teapot_state(
@@ -341,7 +344,8 @@ class TeapotHook:
             logger.info(
                 "Teapot quota exhausted; toggling OFF at %s", TeapotCoords720p.TOGGLE_BUTTON
             )
-            click_fn(*TeapotCoords720p.TOGGLE_BUTTON)
+            if not click_fn(*TeapotCoords720p.TOGGLE_BUTTON):
+                self.last_disable_failed = True
         self.current_run_armed = False
         return False
 
@@ -372,6 +376,7 @@ class TeapotHook:
         clock: Callable[[], float] = time.monotonic,
     ) -> dict[str, bool]:
         """Handle Party bottom toggle slot and multi-item '道具自动使用设定' popup (REQ-10)."""
+        self.last_disable_failed = False
         desired_teapot = self._desired_state(self.teapot_mode, has_quota=self.has_quota)
         desired_storm = self._desired_state(
             self.storm_pod_mode, has_quota=self.has_storm_pod_quota
@@ -514,6 +519,7 @@ class TeapotHook:
         click_fn: Callable[[int, int], bool],
     ) -> dict[str, bool]:
         """Toggle both Storm Pod (left) and Teapot (right) on the Repeat Quest dialog."""
+        self.last_disable_failed = False
         result = {"teapot": False, "storm_pod": False}
         desired_storm = self._desired_state(
             self.storm_pod_mode, has_quota=self.has_storm_pod_quota

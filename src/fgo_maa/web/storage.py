@@ -572,28 +572,30 @@ def build_master_database(
         },
     }
 
+    def _write_json_atomic(path: Path, payload: Any, *, indent: int | None = None) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(payload, ensure_ascii=False, indent=indent)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(text)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
+
     if servants_out or not (output_dir / "servants.json").is_file():
-        (output_dir / "servants.json").write_text(
-            json.dumps(servants_out, ensure_ascii=False), encoding="utf-8"
-        )
+        _write_json_atomic(output_dir / "servants.json", servants_out)
     if master_equips_out is not None or not existing_mc_out.is_file():
-        existing_mc_out.write_text(
-            json.dumps(master_equips_out or [], ensure_ascii=False), encoding="utf-8"
-        )
+        _write_json_atomic(existing_mc_out, master_equips_out or [])
     if command_codes_out is not None or not existing_cc_out.is_file():
-        existing_cc_out.write_text(
-            json.dumps(command_codes_out or [], ensure_ascii=False), encoding="utf-8"
-        )
+        _write_json_atomic(existing_cc_out, command_codes_out or [])
     if equips_out is not None:
-        existing_eq_out.write_text(
-            json.dumps(equips_out, ensure_ascii=False), encoding="utf-8"
-        )
-    (output_dir / "multi_form_servants.json").write_text(
-        json.dumps(multi_forms_out, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    (output_dir / "meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+        _write_json_atomic(existing_eq_out, equips_out)
+    _write_json_atomic(output_dir / "multi_form_servants.json", multi_forms_out, indent=2)
+    _write_json_atomic(output_dir / "meta.json", meta, indent=2)
     return meta
 
 

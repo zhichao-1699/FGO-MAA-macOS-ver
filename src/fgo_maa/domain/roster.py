@@ -633,9 +633,15 @@ def parse_chaldea_roster_json(
             fou_atk = _clamp(val("fou_atk", "fouAtk", "atkFou", default=0), 0, 2000)
             fou_hp = _clamp(val("fou_hp", "fouHp", "hpFou", default=0), 0, 2000)
 
-        bond_level = _clamp(
-            val("bond_level", "bond", "friendship", "bondLv", default=0), 0, 15
-        )
+        explicit_bond_lv = val("bond_level", "bond", "bondLv", default=None)
+        raw_friendship = val("friendship", default=None)
+        if explicit_bond_lv is not None:
+            bond_level = _clamp(explicit_bond_lv, 0, 15)
+        elif raw_friendship is not None and 0 <= int(raw_friendship or 0) <= 15:
+            # Legacy flat format used small `friendship` (0..15) as bond level.
+            bond_level = _clamp(raw_friendship, 0, 15)
+        else:
+            bond_level = 0
         explicit_capped = val("bond_capped", default=None)
         bond_limit = val("bondLimit", "bond_limit", default=None)
         if explicit_capped is not None:
@@ -649,11 +655,13 @@ def parse_chaldea_roster_json(
             10,
             15,
         )
-        bond_points = max(0, int(val("bond_points", "friendship", default=0) or 0))
-        if val("bond", default=None) is None and val("bond_level", default=None) is None:
-            # Avoid treating `friendship` (legacy alias for bond_level when <= 15) as points.
-            if bond_points <= 15:
-                bond_points = 0
+        explicit_bond_pts = val("bond_points", default=None)
+        if explicit_bond_pts is not None:
+            bond_points = max(0, int(explicit_bond_pts or 0))
+        elif raw_friendship is not None and int(raw_friendship or 0) > 15:
+            bond_points = max(0, int(raw_friendship))
+        else:
+            bond_points = 0
 
         is_grand = bool(val("is_grand", "grand", "grandSvt", default=False))
         grand_class = str(val("grand_class", "grandClass", default=""))
@@ -782,12 +790,28 @@ def parse_fgo_capture_response(
     replaced = replaced if isinstance(replaced, Mapping) else {}
     updated = updated if isinstance(updated, Mapping) else {}
 
-    def _rows(key: str) -> list[Mapping[str, Any]]:
+    def _rows(key: str, *, pk_field: str | None = None) -> list[Mapping[str, Any]]:
         out: list[Mapping[str, Any]] = []
+        by_pk: dict[str, Mapping[str, Any]] = {}
+        pk_order: list[str] = []
         for src in (replaced, updated):
             val = src.get(key)
-            if isinstance(val, list):
-                out.extend(x for x in val if isinstance(x, Mapping))
+            if not isinstance(val, list):
+                continue
+            for x in val:
+                if not isinstance(x, Mapping):
+                    continue
+                if pk_field is not None:
+                    pk_raw = x.get(pk_field)
+                    pk = str(pk_raw).strip() if pk_raw is not None else ""
+                    if pk:
+                        if pk not in by_pk:
+                            pk_order.append(pk)
+                        by_pk[pk] = x
+                        continue
+                out.append(x)
+        if pk_field is not None:
+            return [*(by_pk[k] for k in pk_order), *out]
         return out
 
     collection_by_sn: dict[str, Mapping[str, Any]] = {}
@@ -829,8 +853,12 @@ def parse_fgo_capture_response(
         if sid and int(row.get("grandSvt", 1) or 0) != 0:
             grand_sns.add(sid)
 
-    # Combine active box (userSvt) + second archive (userSvtStorage)
-    all_user_svts = [*_rows("userSvt"), *_rows("userSvtStorage")]
+    # Combine active box (userSvt) + second archive (userSvtStorage), deduplicating
+    # updated over replaced by physical entity id so the same copy is never double-counted.
+    all_user_svts = [
+        *_rows("userSvt", pk_field="id"),
+        *_rows("userSvtStorage", pk_field="id"),
+    ]
     ce_id_by_atlas: dict[int, BondCeDefinition] = {}
     for ce in DEFAULT_BOND_CE_CATALOG:
         for aid in (ce.atlas_id, *ce.alt_atlas_ids):
@@ -962,13 +990,19 @@ def parse_fgo_capture_response(
                     ce.bonus_percent == ce.non_mlb_percent
                     and ce.bonus_flat == ce.non_mlb_flat
                 )
-                mlb = same_eff or any(int(c.get("limitCount") or 0) >= 4 for c in copies)
+                mlb_copies = [c for c in copies if int(c.get("limitCount") or 0) >= 4]
+                mlb = same_eff or bool(mlb_copies)
+                # When mixing MLB and non-MLB copies with different effects, count only MLB
+                # copies so the optimizer never fabricates extra full-bonus MLB copies.
+                effective_count = (
+                    len(copies) if (same_eff or not mlb_copies) else len(mlb_copies)
+                )
                 ces_out.append(
                     OwnedBondCe(
                         ce_id=ce.id,
                         owned=True,
                         mlb=mlb,
-                        count=_clamp(len(copies), 1, 5),
+                        count=_clamp(effective_count, 1, 5),
                     )
                 )
             else:

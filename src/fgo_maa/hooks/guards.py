@@ -41,6 +41,7 @@ def _match(image: np.ndarray, template: np.ndarray) -> np.ndarray | None:
 
 class BondGuardConfig(BaseModel, frozen=True):
     enabled: bool = True
+    stop_on_max_bond: bool = True
     stop_on_bond_9: bool = False
     bond_9_min_next_exp: int = Field(default=180_000, ge=0)
     ignore_slots: tuple[int, ...] = ()
@@ -154,14 +155,18 @@ class BondGuardHook:
     def inspect_bond_frame(self, frame_bgr: np.ndarray) -> tuple[int, ...]:
         if not self.enabled:
             return ()
-        slots = tuple(
-            slot
-            for slot in detect_max_bond_slots(
-                frame_bgr,
-                self.bond_max_template,
-                threshold=self.config.match_threshold,
+        slots = (
+            tuple(
+                slot
+                for slot in detect_max_bond_slots(
+                    frame_bgr,
+                    self.bond_max_template,
+                    threshold=self.config.match_threshold,
+                )
+                if slot not in self.config.ignore_slots
             )
-            if slot not in self.config.ignore_slots
+            if self.config.stop_on_max_bond
+            else ()
         )
         bond_9_slots = (
             tuple(
@@ -353,10 +358,15 @@ class StuckWatchdog:
         if self.config.enabled and elapsed >= self.config.stuck_timeout_sec:
             # Keep evidence inside the configured directory even for externally supplied labels.
             safe_label = Path(label).name or "stuck"
-            path = self.config.stuck_dir / f"{safe_label}_{int(now)}.png"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if not cv2.imwrite(str(path), frame_bgr):
-                raise OSError(f"Could not save stuck screenshot: {path}")
+            path: Path | None = self.config.stuck_dir / f"{safe_label}_{int(now)}.png"
+            try:
+                assert path is not None
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if not cv2.imwrite(str(path), frame_bgr):
+                    path = None
+            except Exception:
+                # Never let screenshot persistence failure block stopping a stuck run.
+                path = None
             self._reference = gray
             self.last_change_ts = now
             return StuckCheckResult(True, elapsed, diff, path)
