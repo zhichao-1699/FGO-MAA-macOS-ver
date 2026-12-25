@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "built_at": "2026-12-25T12:32:22.885056+00:00",
+  "source": "Atlas Academy CN + BBchannel aliases (offline bundle)",
+  "servant_count": 451,
+  "master_equip_count": 26,
+  "command_code_count": 212,
+  "equip_count": 2546,
+  "multi_form_profile_count": 33,
+  "multi_form_summary": {
+    "distinct_kit_by_name": 1,
+    "distinct_kit_by_np": 2,
+    "same_kit_multi_name": 27
+  }
+}

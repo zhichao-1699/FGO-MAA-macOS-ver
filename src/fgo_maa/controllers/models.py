@@ -118,15 +118,25 @@ def select_fgo_window(
                 return item
         return None
 
-    # Prefer windows that both match FGO hints and expose a PlayTools address.
+    # Prefer windows with authentic FGO bundle IDs or PlayTools endpoints.
+    # Never match unrelated desktop apps (browsers/IDEs/terminals) whose title merely mentions FGO.
+    fgo_bundle_hints = (
+        "com.bilibili.fatego",
+        "com.aniplex.fategrandorder",
+        "io.playcover.",
+    )
     scored: list[tuple[int, DiscoveredTarget]] = []
     for item in candidates:
+        bundle_lower = item.bundle_id.lower()
         haystack = f"{item.bundle_id} {item.window_title}".lower()
+        is_fgo_bundle = any(hint in bundle_lower for hint in fgo_bundle_hints)
         fgo_hit = any(k in haystack for k in DEFAULT_FGO_KEYWORDS)
         has_addr = item.playtools_address is not None
-        if fgo_hit and has_addr:
+        if is_fgo_bundle and has_addr:
+            scored.append((4, item))
+        elif fgo_hit and has_addr:
             scored.append((3, item))
-        elif fgo_hit:
+        elif is_fgo_bundle:
             scored.append((2, item))
         elif has_addr:
             scored.append((1, item))

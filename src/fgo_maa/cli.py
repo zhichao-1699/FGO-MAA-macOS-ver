@@ -298,6 +298,16 @@ def _cmd_crop(args: argparse.Namespace) -> int:
 
 def _try_load_default_catalog(project_root: Path | None = None) -> GameDataCatalog | None:
     root = (project_root or Path(".")).resolve()
+    master_svt = root / "database/master/servants.json"
+    master_mc = root / "database/master/master_equips.json"
+    if master_svt.is_file():
+        try:
+            return GameDataCatalog.from_master_db_files(
+                servants_path=master_svt,
+                master_equips_path=master_mc if master_mc.is_file() else None,
+            )
+        except Exception:
+            pass
     servant_path = root / "refs/BBC/BBchannel/servant_info_CH.json"
     master_path = root / "refs/BBC/BBchannel/master_info.json"
     if not servant_path.is_file():
@@ -595,7 +605,12 @@ def _cmd_launch(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    project_root = Path(args.project_root).resolve()
+    if args.project_root:
+        project_root = Path(args.project_root).resolve()
+    else:
+        cwd_root = Path(".").resolve()
+        pkg_root = Path(__file__).resolve().parents[2]
+        project_root = cwd_root if (cwd_root / "assets").is_dir() else pkg_root
     resource_dirs = default_resource_dirs(project_root, server=args.server)
     try:
         plan = _load_plan_from_args(
@@ -859,7 +874,12 @@ def _cmd_task(args: argparse.Namespace) -> int:
 
 
 def _cmd_lookup(args: argparse.Namespace) -> int:
-    project_root = Path(args.project_root).resolve()
+    if args.project_root:
+        project_root = Path(args.project_root).resolve()
+    else:
+        cwd_root = Path(".").resolve()
+        pkg_root = Path(__file__).resolve().parents[2]
+        project_root = cwd_root if (cwd_root / "assets").is_dir() else pkg_root
     servant_path = (
         Path(args.servant_db)
         if args.servant_db
@@ -901,10 +921,20 @@ def _cmd_web(args: argparse.Namespace) -> int:
     import uvicorn
 
     from fgo_maa.web import create_app
+    from fgo_maa.web.app import _ensure_macos_display_init
 
-    project_root = Path(args.project_root).resolve()
+    _ensure_macos_display_init()
+
+    if args.project_root:
+        project_root = Path(args.project_root).resolve()
+    else:
+        cwd_root = Path(".").resolve()
+        pkg_root = Path(__file__).resolve().parents[2]
+        project_root = cwd_root if (cwd_root / "assets").is_dir() else pkg_root
     app = create_app(
         project_root=project_root,
+        master_db_dir=Path(args.master_db_dir) if getattr(args, "master_db_dir", None) else None,
+        user_data_dir=Path(args.user_data_dir) if getattr(args, "user_data_dir", None) else None,
         telemetry_db=Path(args.telemetry_db) if args.telemetry_db else None,
         presets_path=Path(args.presets) if args.presets else None,
         log_dir=Path(args.log_dir) if args.log_dir else None,
@@ -1379,7 +1409,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Launch the local-only Web Console on http://127.0.0.1:<port>",
     )
     web.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
-    web.add_argument("--project-root", default=".", help="Project root path")
+    web.add_argument(
+        "--project-root",
+        default=None,
+        help="Project root path (auto-detected if omitted)",
+    )
+    web.add_argument(
+        "--master-db-dir",
+        help="Optional override path for shared offline Master DB (default: database/master)",
+    )
+    web.add_argument(
+        "--user-data-dir",
+        help="Optional override path for personal user data DB (default: user_data)",
+    )
     web.add_argument("--telemetry-db", help="Optional override path for telemetry SQLite DB")
     web.add_argument("--presets", help="Optional override path for presets JSON file")
     web.add_argument("--log-dir", help="Optional override path for MaaFramework logs & anomalies")

@@ -3,16 +3,22 @@ import type {
   BondCeCatalogItem,
   BondOptimizerRequest,
   BondTeamRecommendation,
+  CeCaptureResponse,
+  CeCatalogEntry,
+  CeTemplateItem,
   CommandCodeCatalogItem,
+  GameLaunchStatus,
   MasterEquipCatalogItem,
   OwnedServantRecord,
   PlanImportResponse,
   PresetConfig,
   RosterResponse,
+  RunSettings,
   RunStateSnapshot,
   ServantCatalogItem,
   SessionRecord,
   StatusResponse,
+  StorageInfo,
   TaskPluginInfo,
   WebEventMessage,
 } from './types';
@@ -35,10 +41,36 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+export interface ServantSearchParams {
+  q?: string;
+  servant_class?: string;
+  rarity?: number | null;
+  owned_only?: boolean;
+  bond_min?: number | null;
+  bond_max?: number | null;
+  bond_capped?: boolean | null;
+  form_category?: string;
+  sort?: 'id_asc' | 'id_desc' | 'bond_desc' | 'bond_asc' | 'bond_next_asc' | 'featured' | 'rarity';
+  offset?: number;
+  limit?: number;
+}
+
 export const api = {
   getStatus: () => requestJson<StatusResponse>('/api/status'),
+  getStorageInfo: () => requestJson<StorageInfo>('/api/system/storage'),
   getEvents: (limit = 100) => requestJson<WebEventMessage[]>(`/api/events?limit=${limit}`),
-  startRun: (payload: { preset_id?: string; config?: PresetConfig; entry?: string }) =>
+  getRunSettings: () => requestJson<RunSettings>('/api/run-settings'),
+  saveRunSettings: (settings: RunSettings) =>
+    requestJson<RunSettings>('/api/run-settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+  startRun: (payload: {
+    preset_id?: string;
+    config?: PresetConfig;
+    run_settings?: RunSettings;
+    entry?: string;
+  }) =>
     requestJson<RunStateSnapshot>('/api/run/start', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -57,6 +89,37 @@ export const api = {
     requestJson<ServantCatalogItem[]>(
       `/api/catalog/servants?q=${encodeURIComponent(q)}&limit=${limit}`
     ),
+  searchServantsPaged: async (
+    params: ServantSearchParams
+  ): Promise<{ items: ServantCatalogItem[]; total: number }> => {
+    const qs = new URLSearchParams();
+    if (params.q) qs.set('q', params.q);
+    if (params.servant_class && params.servant_class !== '全部') {
+      qs.set('servant_class', params.servant_class);
+    }
+    if (params.rarity !== undefined && params.rarity !== null) {
+      qs.set('rarity', String(params.rarity));
+    }
+    if (params.owned_only) qs.set('owned_only', 'true');
+    if (params.bond_min !== undefined && params.bond_min !== null) {
+      qs.set('bond_min', String(params.bond_min));
+    }
+    if (params.bond_max !== undefined && params.bond_max !== null) {
+      qs.set('bond_max', String(params.bond_max));
+    }
+    if (params.bond_capped !== undefined && params.bond_capped !== null) {
+      qs.set('bond_capped', params.bond_capped ? 'true' : 'false');
+    }
+    if (params.form_category) qs.set('form_category', params.form_category);
+    if (params.sort) qs.set('sort', params.sort);
+    qs.set('offset', String(params.offset ?? 0));
+    qs.set('limit', String(params.limit ?? 20));
+    const res = await fetch(`/api/catalog/servants?${qs.toString()}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const total = Number(res.headers.get('X-Total-Count') ?? '0');
+    const items = (await res.json()) as ServantCatalogItem[];
+    return { items, total: total || items.length };
+  },
   getServantBySn: (sn: string) =>
     requestJson<ServantCatalogItem[]>(
       `/api/catalog/servants?sn=${encodeURIComponent(sn)}&limit=1`
@@ -71,6 +134,42 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ servant_names, np_names, exact }),
     }),
+  listCeTemplates: () => requestJson<CeTemplateItem[]>('/api/support/ce-templates'),
+  searchCeCatalog: (q = '', limit = 20) =>
+    requestJson<CeCatalogEntry[]>(
+      `/api/support/ce-catalog?q=${encodeURIComponent(q)}&limit=${limit}`
+    ),
+  autoFetchCeTemplate: (payload: { name: string; atlas_id?: number; save_name?: string }) =>
+    requestJson<CeTemplateItem>('/api/support/ce-templates/auto-fetch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  captureSupportForCe: () =>
+    requestJson<CeCaptureResponse>('/api/support/ce-templates/capture', { method: 'POST' }),
+  detectUploadForCe: (image_base64: string) =>
+    requestJson<CeCaptureResponse>('/api/support/ce-templates/detect-upload', {
+      method: 'POST',
+      body: JSON.stringify({ image_base64 }),
+    }),
+  createCustomCeTemplate: (payload: {
+    name: string;
+    image_base64: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    auto_inset: boolean;
+  }) =>
+    requestJson<CeTemplateItem>('/api/support/ce-templates/create', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteCustomCeTemplate: (name: string) =>
+    requestJson<{ deleted: boolean }>(`/api/support/ce-templates/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+  launchGame: () => requestJson<GameLaunchStatus>('/api/device/launch-game', { method: 'POST' }),
+  getLaunchStatus: () => requestJson<GameLaunchStatus>('/api/device/launch-status'),
   listPresets: () => requestJson<PresetConfig[]>('/api/presets'),
   savePreset: (preset: PresetConfig) =>
     requestJson<PresetConfig>('/api/presets', {
@@ -87,11 +186,53 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(record),
     }),
-  importChaldeaRoster: (data: unknown) =>
-    requestJson<{ imported: number; owned_count: number }>('/api/roster/import-chaldea', {
+  importChaldeaRoster: (data: unknown, mode: 'merge' | 'overwrite' = 'merge') =>
+    requestJson<{
+      imported: number;
+      owned_count: number;
+      bond_ces_imported?: number;
+      purged_legacy?: number;
+      cleared_previous?: number;
+      mode?: 'merge' | 'overwrite';
+    }>('/api/roster/import-chaldea', {
       method: 'POST',
-      body: JSON.stringify({ data }),
+      body: JSON.stringify({ data, mode }),
     }),
+  importCaptureRoster: async (
+    payload: File | string,
+    mode: 'merge' | 'overwrite' = 'merge'
+  ): Promise<{
+    imported: number;
+    owned_count: number;
+    grand_count?: number;
+    bond_points_count?: number;
+    bond_ces_imported?: number;
+    purged_legacy?: number;
+    cleared_previous?: number;
+    mode?: 'merge' | 'overwrite';
+  }> => {
+    const res = await fetch(`/api/roster/import-capture?mode=${encodeURIComponent(mode)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      body: payload,
+    });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        detail = body.detail ?? JSON.stringify(body);
+      } catch {
+        // ignore non-json error bodies
+      }
+      throw new Error(detail);
+    }
+    return await res.json();
+  },
+  clearRoster: (resetBondCes = false) =>
+    requestJson<{ cleared: number; reset_bond_ces: boolean }>(
+      `/api/roster/servants?reset_bond_ces=${resetBondCes ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    ),
   bondUpServant: (sn: string, delta = 1) =>
     requestJson<OwnedServantRecord>(
       `/api/roster/bond-up/${encodeURIComponent(sn)}?delta=${delta}`,
@@ -114,6 +255,11 @@ export const api = {
     }),
   listSessions: (limit = 20) => requestJson<SessionRecord[]>(`/api/stats/sessions?limit=${limit}`),
   listTasks: () => requestJson<TaskPluginInfo[]>('/api/tasks'),
+  dryRunTask: (task_name: string, params: Record<string, unknown>) =>
+    requestJson<Record<string, unknown>>('/api/tasks/dry-run', {
+      method: 'POST',
+      body: JSON.stringify({ task_name, params }),
+    }),
   listAnomalies: () => requestJson<AnomalyFileInfo[]>('/api/anomalies'),
 };
 

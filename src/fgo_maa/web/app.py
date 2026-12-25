@@ -1,41 +1,85 @@
 """Localhost console API. The CLI must bind its ASGI server to 127.0.0.1."""
 
 import asyncio
+import base64
+import ctypes
 import json
+import sys
+import threading
+import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
+from urllib.request import Request, urlopen
 
 import anyio
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+import cv2
+import numpy as np
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Query,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi import Request as FastAPIRequest
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 
-from fgo_maa.controllers import discover_playcover_windows, select_fgo_window
+from fgo_maa.controllers import (
+    ControllerMode,
+    LaunchConfig,
+    advance_boot_to_home,
+    discover_playcover_windows,
+    launch_playcover_app,
+    select_fgo_window,
+    wait_for_fgo_window,
+)
 from fgo_maa.domain.bond_optimizer import BondOptimizerRequest, optimize_bond_teams
 from fgo_maa.domain.game_data import (
-    KNOWN_MULTI_FORM_SERVANTS,
     GameDataCatalog,
+    ServantFormProfile,
+    classify_form_category,
+    expand_grand_class_group,
     expand_servant_display_names,
 )
 from fgo_maa.domain.roster import (
     DEFAULT_BOND_CE_CATALOG,
     OwnedBondCe,
     OwnedServantRecord,
+    compute_bond_to_next,
+    default_servant_cost,
+    parse_chaldea_bond_ces_json,
     parse_chaldea_roster_json,
+    parse_fgo_capture_response,
 )
-from fgo_maa.engine.runner import RunnerConfig
+from fgo_maa.engine.runner import RunnerConfig, connect_live_controller
 from fgo_maa.engine.telemetry import TelemetryStore
-from fgo_maa.tasks.plugins import create_default_task_registry
+from fgo_maa.tasks import (
+    LotteryConfig,
+    LotteryTaskPlugin,
+    SkillUpgradeConfig,
+    SkillUpgradeTaskPlugin,
+    create_default_task_registry,
+    parse_skill_target_spec_string,
+)
+from fgo_maa.vision.support_scanner import (
+    SupportLayout720p,
+    find_row_anchors,
+    load_template_with_mask,
+    match_template_score,
+)
 from fgo_maa.web.coordinator import (
     RunAlreadyActiveError,
     RunCoordinator,
     extract_chaldea_team_metadata,
     resolve_plan_from_source,
 )
-from fgo_maa.web.presets import PresetStore
+from fgo_maa.web.presets import PresetStore, RunSettingsStore
 from fgo_maa.web.roster_store import (
     RosterStore,
     parse_atlas_command_codes,
@@ -52,11 +96,202 @@ from fgo_maa.web.schemas import (
     PlanImportRequest,
     PlanImportResponse,
     PresetConfig,
+    RunSettings,
     RunStartRequest,
     RunStopRequest,
     ServantCatalogItem,
     ServantFormInfo,
 )
+from fgo_maa.web.storage import (
+    build_master_database,
+    load_master_multi_form_profiles,
+    migrate_legacy_user_data,
+    resolve_storage_layout,
+)
+
+
+class TaskDryRunRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    task_name: str
+    params: dict[str, Any] = {}
+
+
+class CeUploadDetectRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    image_base64: str = Field(min_length=16)
+
+
+class CeTemplateCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    name: str = Field(min_length=1, max_length=40)
+    image_base64: str = Field(min_length=16)
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    w: int = Field(ge=16)
+    h: int = Field(ge=12)
+    auto_inset: bool = True
+
+
+class CeTemplateAutoFetchRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    name: str = Field(min_length=1, max_length=60)
+    atlas_id: int | None = Field(default=None, ge=1)
+    save_name: str = Field(default="", max_length=40)
+
+
+# Common CN FGO CE nicknames mapped to official CN CE names for auto-template search.
+CE_COMMON_ALIASES: dict[str, str] = {
+    "黑杯": "黑之圣杯",
+    "满破黑杯": "黑之圣杯",
+    "宝石": "万华镜",
+    "宝石翁": "万华镜",
+    "满破宝石": "万华镜",
+    "虚数": "虚数魔术",
+    "宇宙棱镜": "2030年的碎片",
+    "2030": "2030年的碎片",
+    "午餐": "迦勒底午餐时光",
+    "下午茶": "迦勒底下午茶时光",
+    "肖像": "英灵肖像",
+    "魔道元帅": "魔道元帅",
+    "幻想公主": "幻想公主",
+    "苍玉": "苍玉之魔法少女",
+    "天之晚餐": "天之晚餐",
+    "醉贞": "圣夜的晚餐",
+    "相扑": "黄金相扑～岩场～",
+    "看板娘": "唠唠叨叨看板娘",
+    "看板": "唠唠叨叨看板娘",
+    "九首牛魔罗王": "九首牛魔罗王",
+    "牛魔王": "九首牛魔罗王",
+    "鲤鱼": "遮那王流离谭",
+    "捉迷藏": "老成之翁",
+    "芙尔摩斯": "名侦探芙尔摩斯",
+    "蒙娜丽莎": "蒙娜丽莎",
+    "贝拉丽莎": "贝拉丽莎",
+    "小达芬奇": "贝拉丽莎",
+    "个人训练": "迦勒底午餐时光",
+    "魔性菩萨": "魔性菩萨",
+    "菩萨": "魔性菩萨",
+    "极恶非道": "极恶非道",
+    "羁绊礼装": "",
+}
+
+
+def _crop_atlas_equip_face_720p(raw_bytes: bytes) -> np.ndarray:
+    """Convert Atlas Academy 150x68 EquipFace PNG into verified 720p inner-art template (37x103)."""
+    buf = np.frombuffer(raw_bytes, dtype=np.uint8)
+    img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        raise ValueError("无法解码 Atlas 礼装图片")
+    h, w = img.shape[:2]
+    scale = 1.050
+    resized = cv2.resize(
+        img,
+        (max(16, int(round(w * scale))), max(12, int(round(h * scale)))),
+        interpolation=cv2.INTER_AREA,
+    )
+    rh, rw = resized.shape[:2]
+    y0, y1 = int(rh * 0.20), int(rh * 0.72)
+    x0, x1 = int(rw * 0.10), int(rw * 0.75)
+    crop = resized[y0:y1, x0:x1]
+    if crop.shape[0] < 12 or crop.shape[1] < 24:
+        raise ValueError("礼装卡面尺寸异常")
+    return crop
+
+
+def _ensure_macos_display_init() -> None:
+    if sys.platform == "darwin":
+        try:
+            ctypes.CDLL(
+                "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+            ).CGMainDisplayID()
+        except Exception:
+            pass
+
+
+def _decode_base64_bgr(raw: str) -> np.ndarray:
+    payload = raw.split(",", 1)[1] if "," in raw else raw
+    try:
+        data = base64.b64decode(payload, validate=False)
+    except Exception as exc:
+        raise ValueError(f"Invalid base64 image: {exc}") from exc
+    buf = np.frombuffer(data, dtype=np.uint8)
+    img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    if img is None or not img.size:
+        raise ValueError("Unable to decode PNG/JPG image")
+    return img
+
+
+def _encode_bgr_data_url(img: np.ndarray) -> str:
+    ok, buf = cv2.imencode(".png", img)
+    if not ok:
+        raise RuntimeError("Failed to encode PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def _detect_ce_boxes_on_frame(frame_bgr: np.ndarray, support_dir: Path) -> list[dict[str, Any]]:
+    """Detect visible Normal / Grand CE bounding boxes on a 1280x720 support screenshot."""
+    confirm_tpl = load_template_with_mask(support_dir / "confirm_setup.png")
+    if confirm_tpl is None:
+        return []
+    grand_tpl = load_template_with_mask(support_dir / "grand_indicator.png")
+    anchors = find_row_anchors(frame_bgr, confirm_tpl)
+    layout = SupportLayout720p
+    h_img, w_img = frame_bgr.shape[:2]
+    boxes: list[dict[str, Any]] = []
+    for idx, anchor in enumerate(anchors):
+        is_grand = False
+        if grand_tpl is not None:
+            gy0 = max(0, anchor.y + layout.GRAND_INDICATOR_DY_START)
+            gy1 = min(h_img, anchor.y + layout.GRAND_INDICATOR_DY_END)
+            gx0 = max(0, layout.GRAND_INDICATOR_X)
+            gx1 = min(w_img, layout.GRAND_INDICATOR_X + layout.GRAND_INDICATOR_W)
+            if gy1 > gy0 and gx1 > gx0:
+                is_grand = match_template_score(frame_bgr[gy0:gy1, gx0:gx1], grand_tpl) >= 0.72
+        if is_grand:
+            ny0 = max(0, anchor.y + layout.GRAND_NORMAL_DY_START)
+            ny1 = min(h_img, anchor.y + layout.GRAND_NORMAL_DY_END)
+            if ny1 - ny0 >= 30:
+                boxes.append(
+                    {
+                        "label": f"第{idx + 1}行 · 冠位通常礼装",
+                        "row_index": idx,
+                        "slot_kind": "grand_normal",
+                        "x": layout.GRAND_CE_X,
+                        "y": ny0,
+                        "w": layout.GRAND_CE_W,
+                        "h": ny1 - ny0,
+                    }
+                )
+            ry0 = max(0, anchor.y + layout.GRAND_REWARD_DY_START)
+            ry1 = min(h_img, anchor.y + layout.GRAND_REWARD_DY_END)
+            if ry1 - ry0 >= 30:
+                boxes.append(
+                    {
+                        "label": f"第{idx + 1}行 · 冠位奖励礼装",
+                        "row_index": idx,
+                        "slot_kind": "grand_reward",
+                        "x": layout.GRAND_CE_X,
+                        "y": ry0,
+                        "w": layout.GRAND_CE_W,
+                        "h": ry1 - ry0,
+                    }
+                )
+        else:
+            cy0 = max(0, anchor.y + layout.CE_DY_START)
+            cy1 = min(h_img, anchor.y + layout.CE_DY_END)
+            if cy1 - cy0 >= 30:
+                boxes.append(
+                    {
+                        "label": f"第{idx + 1}行 · 概念礼装",
+                        "row_index": idx,
+                        "slot_kind": "normal",
+                        "x": layout.CE_BOX_X,
+                        "y": cy0,
+                        "w": layout.CE_BOX_W,
+                        "h": cy1 - cy0,
+                    }
+                )
+    return boxes
 
 
 def _probe() -> dict[str, Any]:
@@ -112,8 +347,11 @@ class _LocalOnly:
 def create_app(
     project_root: Path | None = None,
     *,
+    master_db_dir: Path | None = None,
+    user_data_dir: Path | None = None,
     telemetry_db: Path | None = None,
     presets_path: Path | None = None,
+    run_settings_path: Path | None = None,
     roster_db: Path | str | None = None,
     log_dir: Path | None = None,
     static_dir: Path | None = None,
@@ -121,91 +359,221 @@ def create_app(
     probe_fn: Callable[[], dict[str, Any]] | None = None,
     atlas_fetcher: Callable[[str], Any] | None = None,
 ) -> FastAPI:
-    project_root = (project_root or Path(".")).resolve()
-    telemetry_db = telemetry_db or project_root / "debug/telemetry.db"
-    presets_path = presets_path or project_root / "data/presets.json"
-    roster_db = roster_db if roster_db is not None else project_root / "data/roster.db"
-    log_dir = log_dir or project_root / "debug/maa_logs"
+    root = (project_root or Path(".")).resolve()
+    layout = resolve_storage_layout(
+        root,
+        master_db_dir=master_db_dir,
+        user_data_dir=user_data_dir,
+        roster_db=roster_db,
+        presets_path=presets_path,
+        run_settings_path=run_settings_path,
+        telemetry_db=telemetry_db,
+        log_dir=log_dir,
+    )
+    migrated_files = migrate_legacy_user_data(layout)
+
     static_dir = (
         static_dir if static_dir is not None else Path(__file__).resolve().parent / "static"
     )
-    catalog_path = project_root / "refs/BBC/BBchannel/servant_info_CH.json"
-    master_path = project_root / "refs/BBC/BBchannel/master_info.json"
-    catalog = GameDataCatalog.from_bbchannel_files(
-        catalog_path if catalog_path.is_file() else None,
-        master_path if master_path.is_file() else None,
-    )
-    presets = PresetStore(presets_path)
-    roster_store = RosterStore(roster_db)
 
-    atlas_dir = project_root / "data/atlas_cn"
+    # Load offline Master DB first (shareable, zero-network);
+    # fallback to legacy refs/BBC + data/atlas_cn.
+    master_svts_file = layout.master_db_dir / "servants.json"
+    master_mcs_file = layout.master_db_dir / "master_equips.json"
+    master_ccs_file = layout.master_db_dir / "command_codes.json"
+    master_eqs_file = layout.master_db_dir / "equips.json"
+    master_meta_file = layout.master_db_dir / "meta.json"
+    bbc_svt_file = root / "refs/BBC/BBchannel/servant_info_CH.json"
+    bbc_mc_file = root / "refs/BBC/BBchannel/master_info.json"
+
+    def _load_catalog() -> GameDataCatalog:
+        if master_svts_file.is_file():
+            return GameDataCatalog.from_master_db_files(
+                master_svts_file,
+                master_mcs_file if master_mcs_file.is_file() else None,
+            )
+        return GameDataCatalog.from_bbchannel_files(
+            bbc_svt_file if bbc_svt_file.is_file() else None,
+            bbc_mc_file if bbc_mc_file.is_file() else None,
+        )
+
+    catalog = _load_catalog()
+
+    presets = PresetStore(layout.presets_path)
+    run_settings_store = RunSettingsStore(layout.run_settings_path)
+    actual_roster_db: Path | str = ":memory:" if str(roster_db) == ":memory:" else layout.roster_db
+    roster_store = RosterStore(actual_roster_db)
+
+    atlas_dir = root / "data/atlas_cn"
     atlas_servants_by_sn: dict[str, dict[str, Any]] = {}
     atlas_servants_by_name: dict[str, dict[str, Any]] = {}
     atlas_master_equips: list[MasterEquipCatalogItem] = []
     atlas_command_codes: list[CommandCodeCatalogItem] = []
+    master_equips_catalog: list[dict[str, Any]] = []
+    multi_form_profiles: tuple[ServantFormProfile, ...] = ()
+    master_meta: dict[str, Any] = {}
 
-    def _load_local_atlas_cache() -> None:
+    def _hydrate_master_and_atlas(*, reload_catalog: bool = False) -> None:
+        nonlocal catalog
         nonlocal atlas_servants_by_sn, atlas_servants_by_name
-        nonlocal atlas_master_equips, atlas_command_codes
-        compact_file = atlas_dir / "compact_servants.json"
-        svt_file = atlas_dir / "nice_servant.json"
-        if compact_file.is_file():
+        nonlocal atlas_master_equips, atlas_command_codes, master_equips_catalog
+        nonlocal multi_form_profiles, master_meta
+
+        if reload_catalog:
+            catalog = _load_catalog()
+            app.state.catalog = catalog
+            coordinator.update_catalog(catalog)
+
+        multi_form_profiles = load_master_multi_form_profiles(layout.master_db_dir)
+        if master_meta_file.is_file():
             try:
-                parsed = json.loads(compact_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict):
+                master_meta = json.loads(master_meta_file.read_text(encoding="utf-8"))
+            except Exception:
+                master_meta = {}
+
+        if master_svts_file.is_file():
+            try:
+                raw_svts = json.loads(master_svts_file.read_text(encoding="utf-8"))
+                if isinstance(raw_svts, list):
+                    parsed = {str(item["sn"]): item for item in raw_svts if item.get("sn")}
                     atlas_servants_by_sn = parsed
                     atlas_servants_by_name = {
                         v["name"]: v for v in parsed.values() if v.get("name")
                     }
-                    if atlas_fetcher is None and roster_store.atlas_meta_count() == 0:
+                    if atlas_fetcher is None and (
+                        roster_store.atlas_meta_count() == 0
+                        or (
+                            any(v.get("trait_variants") for v in parsed.values())
+                            and roster_store.atlas_variant_count() == 0
+                        )
+                        or (
+                            any(v.get("bond_growth") for v in parsed.values())
+                            and roster_store.atlas_bond_growth_count() == 0
+                        )
+                    ):
                         roster_store.upsert_atlas_metadata(parsed)
             except Exception:
                 pass
-        elif svt_file.is_file():
-            try:
-                parsed = parse_atlas_nice_servants(json.loads(svt_file.read_text(encoding="utf-8")))
-                atlas_servants_by_sn = parsed
-                atlas_servants_by_name = {
-                    v["name"]: v for v in parsed.values() if v.get("name")
-                }
-                compact_file.write_text(json.dumps(parsed, ensure_ascii=False), encoding="utf-8")
-                if atlas_fetcher is None and roster_store.atlas_meta_count() == 0:
-                    roster_store.upsert_atlas_metadata(parsed)
-            except Exception:
-                pass
-        mc_file = atlas_dir / "nice_mystic_code.json"
-        if mc_file.is_file():
-            try:
-                atlas_master_equips = [
-                    MasterEquipCatalogItem(**item)
-                    for item in parse_atlas_mystic_codes(
-                        json.loads(mc_file.read_text(encoding="utf-8"))
+        else:
+            compact_file = atlas_dir / "compact_servants.json"
+            svt_file = atlas_dir / "nice_servant.json"
+            if compact_file.is_file():
+                try:
+                    parsed = json.loads(compact_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        atlas_servants_by_sn = parsed
+                        atlas_servants_by_name = {
+                            v["name"]: v for v in parsed.values() if v.get("name")
+                        }
+                        if atlas_fetcher is None and roster_store.atlas_meta_count() == 0:
+                            roster_store.upsert_atlas_metadata(parsed)
+                except Exception:
+                    pass
+            elif svt_file.is_file():
+                try:
+                    parsed = parse_atlas_nice_servants(
+                        json.loads(svt_file.read_text(encoding="utf-8"))
                     )
+                    atlas_servants_by_sn = parsed
+                    atlas_servants_by_name = {
+                        v["name"]: v for v in parsed.values() if v.get("name")
+                    }
+                    compact_file.write_text(
+                        json.dumps(parsed, ensure_ascii=False), encoding="utf-8"
+                    )
+                    if atlas_fetcher is None and (
+                        roster_store.atlas_meta_count() == 0
+                        or (
+                            any(v.get("trait_variants") for v in parsed.values())
+                            and roster_store.atlas_variant_count() == 0
+                        )
+                        or (
+                            any(v.get("bond_growth") for v in parsed.values())
+                            and roster_store.atlas_bond_growth_count() == 0
+                        )
+                    ):
+                        roster_store.upsert_atlas_metadata(parsed)
+                except Exception:
+                    pass
+
+        if master_mcs_file.is_file():
+            try:
+                raw_mcs = json.loads(master_mcs_file.read_text(encoding="utf-8"))
+                atlas_master_equips = [
+                    MasterEquipCatalogItem(
+                        **item,
+                        has_order_change="order_change" in (item.get("skill_target_kinds") or ()),
+                    )
+                    for item in raw_mcs
                 ]
             except Exception:
                 pass
-        cc_file = atlas_dir / "nice_command_code.json"
-        if cc_file.is_file():
+        elif (atlas_dir / "nice_mystic_code.json").is_file():
+            try:
+                raw_mcs = parse_atlas_mystic_codes(
+                    json.loads((atlas_dir / "nice_mystic_code.json").read_text(encoding="utf-8"))
+                )
+                atlas_master_equips = [
+                    MasterEquipCatalogItem(
+                        **item,
+                        has_order_change="order_change" in (item.get("skill_target_kinds") or ()),
+                    )
+                    for item in raw_mcs
+                ]
+            except Exception:
+                pass
+
+        if master_ccs_file.is_file():
+            try:
+                atlas_command_codes = [
+                    CommandCodeCatalogItem(**item)
+                    for item in json.loads(master_ccs_file.read_text(encoding="utf-8"))
+                ]
+            except Exception:
+                pass
+        elif (atlas_dir / "nice_command_code.json").is_file():
             try:
                 atlas_command_codes = [
                     CommandCodeCatalogItem(**item)
                     for item in parse_atlas_command_codes(
-                        json.loads(cc_file.read_text(encoding="utf-8"))
+                        json.loads(
+                            (atlas_dir / "nice_command_code.json").read_text(encoding="utf-8")
+                        )
                     )
                 ]
             except Exception:
                 pass
 
-    _load_local_atlas_cache()
+        if master_eqs_file.is_file():
+            try:
+                loaded_eqs = json.loads(master_eqs_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_eqs, list):
+                    master_equips_catalog = loaded_eqs
+            except Exception:
+                pass
+
+    _hydrate_master_and_atlas()
 
     coordinator = RunCoordinator(
-        project_root=project_root,
-        telemetry_db=telemetry_db,
-        log_dir=log_dir,
+        project_root=root,
+        telemetry_db=layout.telemetry_db,
+        log_dir=layout.log_dir,
+        support_templates_dir=layout.user_data_dir / "support_templates",
+        master_ce_templates_dir=layout.master_ce_templates_dir,
         catalog=catalog,
         roster_store=roster_store,
         runner_factory=runner_factory,
     )
+
+    launch_lock = threading.Lock()
+    launch_state: dict[str, Any] = {
+        "status": "idle",
+        "message": "",
+        "entered_home": False,
+        "taps_sent": 0,
+        "confirmations_clicked": 0,
+        "matched_keyword": "",
+    }
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -217,16 +585,37 @@ def create_app(
     app.add_middleware(_LocalOnly)
     app.state.coordinator = coordinator
     app.state.presets = presets
+    app.state.run_settings = run_settings_store
     app.state.roster = roster_store
     app.state.catalog = catalog
+    app.state.storage = layout
 
     def summary() -> dict[str, Any]:
-        with TelemetryStore(telemetry_db if telemetry_db.exists() else ":memory:") as store:
+        db_path = layout.telemetry_db
+        with TelemetryStore(db_path if db_path.exists() else ":memory:") as store:
             return store.get_global_stats().model_dump(mode="json")
 
     @app.get("/api/health")
     def health():
         return {"status": "ok", "version": "0.1.0"}
+
+    @app.get("/api/system/storage")
+    def system_storage():
+        return {
+            "framework_root": str(layout.framework_root),
+            "master_db_dir": str(layout.master_db_dir),
+            "master_db_ready": master_svts_file.is_file(),
+            "master_meta": master_meta,
+            "user_data_dir": str(layout.user_data_dir),
+            "files": {
+                "roster_db": str(actual_roster_db),
+                "presets_json": str(layout.presets_path),
+                "run_settings_json": str(layout.run_settings_path),
+                "telemetry_db": str(layout.telemetry_db),
+                "log_dir": str(layout.log_dir),
+            },
+            "migrated_legacy_files": migrated_files,
+        }
 
     @app.get("/api/status")
     def status():
@@ -245,6 +634,14 @@ def create_app(
     def events(limit: int = Query(default=100, ge=0)):
         return coordinator.recent_events(limit)
 
+    @app.get("/api/run-settings")
+    def get_run_settings():
+        return run_settings_store.get()
+
+    @app.put("/api/run-settings")
+    def save_run_settings(settings: RunSettings):
+        return run_settings_store.save(settings)
+
     @app.post("/api/run/start")
     def start(req: RunStartRequest):
         preset = req.config
@@ -254,8 +651,11 @@ def create_app(
                 raise HTTPException(404, "Preset not found")
         if preset is None:
             raise HTTPException(422, "Provide preset_id or config")
+        effective_run_settings = req.run_settings
+        if effective_run_settings is None and req.preset_id is not None:
+            effective_run_settings = run_settings_store.get()
         try:
-            return coordinator.start(preset, entry=req.entry)
+            return coordinator.start(preset, run_settings=effective_run_settings, entry=req.entry)
         except RunAlreadyActiveError as exc:
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
@@ -298,6 +698,7 @@ def create_app(
                 name=item.name,
                 skill_names=list(item.skill_names),
                 skill_target_kinds=[k.value for k in item.skill_target_kinds],
+                has_order_change=any(k.value == "order_change" for k in item.skill_target_kinds),
             )
             for item in catalog.master_equips
         ]
@@ -313,42 +714,219 @@ def create_app(
         return sorted(items, key=lambda c: (-c.rarity, c.id))[:limit]
 
     @app.get("/api/catalog/servants")
-    def servants(q: str = "", sn: str = "", limit: int = Query(default=30, ge=0)):
-        known = {form.sn for form in KNOWN_MULTI_FORM_SERVANTS}
-        if sn.strip():
-            found = catalog.get_by_sn(sn.strip())
-            items = (found,) if found is not None else ()
-        elif q.strip():
-            exact = catalog.get_by_sn(q.strip())
-            searched = list(catalog.search_servants(q, limit=limit))
-            if exact is not None and all(s.sn != exact.sn for s in searched):
-                searched = [exact, *searched[: max(0, limit - 1)]]
-            items = tuple(searched)
+    def servants(
+        response: Response,
+        q: str = "",
+        sn: str = "",
+        servant_class: str = "",
+        rarity: int | None = Query(default=None, ge=0, le=5),
+        owned_only: bool = False,
+        bond_min: int | None = Query(default=None, ge=0, le=15),
+        bond_max: int | None = Query(default=None, ge=0, le=15),
+        bond_capped: bool | None = None,
+        form_category: str = "",
+        sort: str = "featured",
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=30, ge=0, le=600),
+    ):
+        forms_by_sn: dict[str, list[ServantFormProfile]] = {}
+        for form in multi_form_profiles:
+            forms_by_sn.setdefault(form.sn, []).append(form)
+        known = set(forms_by_sn.keys())
+
+        def _cno(item: Any) -> int:
+            cno = getattr(item, "collection_no", 0) or 0
+            if cno:
+                return int(cno)
+            info = atlas_servants_by_sn.get(item.sn)
+            return int(info.get("collection_no") or 0) if info else 0
+
+        def _sn_num(sn_val: str) -> int:
+            try:
+                return int(sn_val)
+            except ValueError:
+                return 0
+
+        sn_clean = sn.strip()
+        if sn_clean:
+            found = catalog.get_by_sn(sn_clean)
+            candidates = [found] if found is not None else []
+            single_rec = roster_store.get_servant(sn_clean) if found is not None else None
+            roster_map = {single_rec.sn: single_rec} if single_rec is not None else {}
         else:
-            items = tuple(
-                sorted(catalog.servants, key=lambda item: item.sn not in known)[:limit]
+            roster_map = {rec.sn: rec for rec in roster_store.list_servants()}
+            if q.strip():
+                exact = catalog.get_by_sn(q.strip())
+                searched = list(catalog.search_servants(q, limit=600))
+                if exact is not None and all(s.sn != exact.sn for s in searched):
+                    searched = [exact, *searched]
+                candidates = searched
+            else:
+                candidates = list(catalog.servants)
+
+        def _bond_growth_for(item_sn: str, owned_rec: OwnedServantRecord | None) -> tuple[int, ...]:
+            if owned_rec is not None and owned_rec.bond_growth:
+                return owned_rec.bond_growth
+            info = atlas_servants_by_sn.get(item_sn)
+            raw_bg = info.get("bond_growth") if info else None
+            return tuple(int(x) for x in raw_bg) if raw_bg else ()
+
+        # Apply optional class / rarity / ownership / bond / form_category filters
+        allowed_class_set: set[str] = set()
+        if servant_class.strip():
+            for token in servant_class.split(","):
+                for exp in expand_grand_class_group(token):
+                    allowed_class_set.add(exp.casefold())
+
+        filtered: list[
+            tuple[Any, OwnedServantRecord | None, list[ServantFormProfile], str, int | None]
+        ] = []
+        for item in candidates:
+            if allowed_class_set:
+                ic = item.servant_class.casefold()
+                if ic not in allowed_class_set:
+                    continue
+            if rarity is not None and item.rarity != rarity:
+                continue
+            owned_rec = roster_map.get(item.sn)
+            is_owned = bool(owned_rec and owned_rec.owned)
+            if owned_only and not is_owned:
+                continue
+            b_lv = owned_rec.bond_level if owned_rec else 0
+            b_cap = bool(owned_rec and (owned_rec.bond_capped or owned_rec.bond_level >= 15))
+            if bond_min is not None and b_lv < bond_min:
+                continue
+            if bond_max is not None and b_lv > bond_max:
+                continue
+            if bond_capped is not None and b_cap != bond_capped:
+                continue
+            item_forms = forms_by_sn.get(item.sn, [])
+            cat = classify_form_category(item_forms)
+            if form_category:
+                if form_category == "distinct_kit" and not cat.startswith("distinct_kit"):
+                    continue
+                elif form_category == "multi_form" and cat == "normal":
+                    continue
+                elif form_category not in {"distinct_kit", "multi_form"} and cat != form_category:
+                    continue
+            b_pts = owned_rec.bond_points if owned_rec else 0
+            bg = _bond_growth_for(item.sn, owned_rec)
+            b_next = compute_bond_to_next(b_lv, b_pts, bg) if is_owned else None
+            filtered.append((item, owned_rec, item_forms, cat, b_next))
+
+        # Deterministic ordering (preserve search relevance when q is set and sort is default)
+        if sort == "id_desc":
+            filtered.sort(
+                key=lambda row: (
+                    _cno(row[0]) == 0,
+                    -_cno(row[0]),
+                    -_sn_num(row[0].sn),
+                    row[0].sn,
+                )
             )
+        elif sort == "bond_desc":
+            filtered.sort(
+                key=lambda row: (
+                    not bool(row[1] and row[1].owned),
+                    -(row[1].bond_level if row[1] else 0),
+                    -(row[1].bond_points if row[1] else 0),
+                    _cno(row[0]) == 0,
+                    _cno(row[0]),
+                    row[0].sn,
+                )
+            )
+        elif sort == "bond_asc":
+            filtered.sort(
+                key=lambda row: (
+                    not bool(row[1] and row[1].owned),
+                    row[1].bond_level if row[1] else 0,
+                    row[1].bond_points if row[1] else 0,
+                    _cno(row[0]) == 0,
+                    _cno(row[0]),
+                    row[0].sn,
+                )
+            )
+        elif sort == "bond_next_asc":
+            filtered.sort(
+                key=lambda row: (
+                    not bool(row[1] and row[1].owned),
+                    row[4] is None or row[4] == 0 or bool(row[1] and row[1].bond_capped),
+                    row[4] if (row[4] is not None and row[4] > 0) else 999_999_999,
+                    -(row[1].bond_level if row[1] else 0),
+                    _cno(row[0]) == 0,
+                    _cno(row[0]),
+                    row[0].sn,
+                )
+            )
+        elif sort == "rarity":
+            filtered.sort(
+                key=lambda row: (-row[0].rarity, _cno(row[0]) == 0, _cno(row[0]), row[0].sn)
+            )
+        elif sort == "featured" and not q.strip():
+            filtered.sort(
+                key=lambda row: (
+                    row[0].sn not in known,
+                    -row[0].rarity,
+                    _cno(row[0]),
+                    row[0].sn,
+                )
+            )
+        elif not q.strip() or sort == "id_asc":
+            filtered.sort(
+                key=lambda row: (_cno(row[0]) == 0, _cno(row[0]), _sn_num(row[0].sn), row[0].sn)
+            )
+
+        response.headers["X-Total-Count"] = str(len(filtered))
+        page_items = filtered[offset : offset + limit] if limit > 0 else []
+
         result = []
-        for item in items:
-            forms = [
-                ServantFormInfo(**form.model_dump())
-                for form in KNOWN_MULTI_FORM_SERVANTS
-                if form.sn == item.sn
-            ]
+        for item, owned_rec, item_forms, cat, b_next in page_items:
+            forms = [ServantFormInfo(**form.model_dump()) for form in item_forms]
             atlas_info = atlas_servants_by_sn.get(item.sn) or atlas_servants_by_name.get(item.name)
             base_dump = item.model_dump()
+            if (
+                not base_dump.get("collection_no")
+                and atlas_info
+                and atlas_info.get("collection_no")
+            ):
+                base_dump["collection_no"] = int(atlas_info["collection_no"])
             if atlas_info:
                 if atlas_info.get("skill_names"):
                     base_dump["skill_names"] = atlas_info["skill_names"]
                 if atlas_info.get("skill_target_kinds"):
                     base_dump["skill_target_kinds"] = atlas_info["skill_target_kinds"]
+            cost = (
+                owned_rec.cost
+                if owned_rec is not None
+                else int(
+                    atlas_info.get("cost", default_servant_cost(item.rarity, item.sn))
+                    if atlas_info
+                    else default_servant_cost(item.rarity, item.sn)
+                )
+            )
+            np_names_list: list[str] = list(
+                atlas_info.get("np_names", []) if atlas_info else []
+            )
+            for form in forms:
+                for np_nm in form.np_names:
+                    if np_nm and np_nm not in np_names_list:
+                        np_names_list.append(np_nm)
             result.append(
                 ServantCatalogItem(
                     **base_dump,
+                    cost=cost,
+                    np_names=np_names_list,
                     avatar_url=atlas_info.get("avatar_url", "") if atlas_info else "",
                     skill_icons=atlas_info.get("skill_icons", []) if atlas_info else [],
                     forms=forms,
                     has_distinct_kits=any(form.distinct_kit for form in forms),
+                    form_category=cat,
+                    owned=bool(owned_rec and owned_rec.owned),
+                    bond_level=owned_rec.bond_level if owned_rec else 0,
+                    bond_capped=owned_rec.bond_capped if owned_rec else False,
+                    bond_points=owned_rec.bond_points if owned_rec else 0,
+                    bond_limit=owned_rec.bond_limit if owned_rec else 10,
+                    bond_to_next=b_next,
                 )
             )
         return result
@@ -362,8 +940,401 @@ def create_app(
                 req.servant_names,
                 np_names=req.np_names,
                 catalog=catalog,
+                profiles=multi_form_profiles,
             )
         }
+
+    # --- Support CE Image Templates (Built-in Master DB + Personal Custom) ---
+    support_asset_dir = root / "assets" / "resource" / "server" / "cn" / "image" / "support"
+
+    def _safe_ce_name(raw_name: str) -> str:
+        cleaned = raw_name.strip()
+        if (
+            not cleaned
+            or len(cleaned) > 40
+            or "/" in cleaned
+            or "\\" in cleaned
+            or ".." in cleaned
+            or "\x00" in cleaned
+        ):
+            raise HTTPException(400, "礼装名称不能为空且不能包含路径分隔符")
+        return cleaned
+
+    @app.get("/api/support/ce-templates")
+    def list_ce_templates():
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        # 1. Personal custom templates (highest priority)
+        if layout.user_ce_templates_dir.is_dir():
+            for path in sorted(layout.user_ce_templates_dir.glob("*.png")):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                nm = path.stem
+                seen.add(nm)
+                items.append(
+                    {
+                        "name": nm,
+                        "source": "custom",
+                        "category": "custom",
+                        "image_url": f"/api/support/ce-templates/image/custom/{quote(path.name)}",
+                    }
+                )
+        # 2. Built-in offline Master DB templates
+        index_meta: dict[str, dict[str, Any]] = {}
+        index_file = layout.master_ce_templates_dir / "index.json"
+        if index_file.is_file():
+            try:
+                for entry in json.loads(index_file.read_text(encoding="utf-8")):
+                    if isinstance(entry, dict) and entry.get("name"):
+                        index_meta[str(entry["name"])] = entry
+            except Exception:
+                pass
+        if layout.master_ce_templates_dir.is_dir():
+            # Preserve index.json order first, then any extra PNGs
+            ordered_names = list(index_meta.keys()) + [
+                p.stem
+                for p in sorted(layout.master_ce_templates_dir.glob("*.png"))
+                if p.stem not in index_meta
+            ]
+            for nm in ordered_names:
+                path = layout.master_ce_templates_dir / f"{nm}.png"
+                if nm in seen or not path.is_file() or path.is_symlink():
+                    continue
+                seen.add(nm)
+                meta_e = index_meta.get(nm, {})
+                items.append(
+                    {
+                        "name": nm,
+                        "source": "builtin",
+                        "category": str(meta_e.get("category", "bond")),
+                        "image_url": f"/api/support/ce-templates/image/builtin/{quote(path.name)}",
+                    }
+                )
+        return items
+
+    @app.get("/api/support/ce-templates/image/{source}/{filename}")
+    def get_ce_template_image(source: str, filename: str):
+        if source not in {"builtin", "custom"}:
+            raise HTTPException(404, "Invalid template source")
+        if "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".png"):
+            raise HTTPException(400, "Invalid filename")
+        base_dir = (
+            layout.user_ce_templates_dir if source == "custom" else layout.master_ce_templates_dir
+        )
+        path = base_dir / filename
+        if not path.is_file() or path.is_symlink():
+            raise HTTPException(404, "Template not found")
+        return FileResponse(path, media_type="image/png")
+
+    @app.post("/api/support/ce-templates/capture")
+    def capture_support_for_ce():
+        _ensure_macos_display_init()
+        try:
+            ctrl, _ = connect_live_controller(mode=ControllerMode.HYBRID)
+            if not ctrl.post_screencap().wait().succeeded or ctrl.cached_image is None:
+                raise RuntimeError("截取游戏画面失败")
+            frame = ctrl.cached_image
+            if frame.shape[1] != 1280 or frame.shape[0] != 720:
+                frame = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_AREA)
+            boxes = _detect_ce_boxes_on_frame(frame, support_asset_dir)
+            return {
+                "image_base64": _encode_bgr_data_url(frame),
+                "width": int(frame.shape[1]),
+                "height": int(frame.shape[0]),
+                "detected_boxes": boxes,
+            }
+        except Exception as exc:
+            raise HTTPException(502, f"获取游戏画面失败：{exc}") from exc
+
+    @app.post("/api/support/ce-templates/detect-upload")
+    def detect_uploaded_support_for_ce(req: CeUploadDetectRequest):
+        try:
+            frame = _decode_base64_bgr(req.image_base64)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        h, w = frame.shape[:2]
+        if w > 0 and h > 0 and (w != 1280 or h != 720):
+            ratio = w / h
+            if abs(ratio - 16.0 / 9.0) <= 0.08:
+                frame = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_AREA)
+        boxes = _detect_ce_boxes_on_frame(frame, support_asset_dir)
+        return {
+            "image_base64": _encode_bgr_data_url(frame),
+            "width": int(frame.shape[1]),
+            "height": int(frame.shape[0]),
+            "detected_boxes": boxes,
+        }
+
+    @app.post("/api/support/ce-templates/create")
+    def create_custom_ce_template(req: CeTemplateCreateRequest):
+        clean_name = _safe_ce_name(req.name)
+        try:
+            frame = _decode_base64_bgr(req.image_base64)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        h_img, w_img = frame.shape[:2]
+        x0 = max(0, min(w_img - 1, req.x))
+        y0 = max(0, min(h_img - 1, req.y))
+        x1 = max(x0 + 1, min(w_img, req.x + req.w))
+        y1 = max(y0 + 1, min(h_img, req.y + req.h))
+        crop = frame[y0:y1, x0:x1]
+        if req.auto_inset and crop.shape[0] >= 36 and crop.shape[1] >= 80:
+            ch, cw = crop.shape[:2]
+            # Trim outer frame & right MLB star so template matches both MLB and non-MLB rows.
+            ix0, ix1 = int(cw * 0.10), int(cw * 0.76)
+            iy0, iy1 = int(ch * 0.16), int(ch * 0.80)
+            if ix1 - ix0 >= 24 and iy1 - iy0 >= 16:
+                crop = crop[iy0:iy1, ix0:ix1]
+        if crop.shape[0] < 10 or crop.shape[1] < 16:
+            raise HTTPException(400, "框选区域过小，无法生成礼装模板")
+        layout.user_ce_templates_dir.mkdir(parents=True, exist_ok=True)
+        out_path = layout.user_ce_templates_dir / f"{clean_name}.png"
+        if not cv2.imwrite(str(out_path), crop):
+            raise HTTPException(500, "保存礼装模板失败")
+        return {
+            "name": clean_name,
+            "source": "custom",
+            "category": "custom",
+            "width": int(crop.shape[1]),
+            "height": int(crop.shape[0]),
+            "image_url": f"/api/support/ce-templates/image/custom/{quote(out_path.name)}",
+        }
+
+    @app.get("/api/support/ce-catalog")
+    def search_ce_catalog(q: str = "", limit: int = Query(default=20, ge=1, le=50)):
+        raw_q = q.strip()
+        if not raw_q:
+            # Return top 5-star non-bond CEs as quick suggestions
+            top = [e for e in master_equips_catalog if e.get("rarity", 0) >= 5][:limit]
+            return top
+        mapped = CE_COMMON_ALIASES.get(raw_q, "")
+        q_norm = raw_q.casefold()
+        m_norm = mapped.casefold() if mapped else ""
+
+        def _score(entry: dict[str, Any]) -> int:
+            nm = str(entry.get("name", "")).casefold()
+            eid = str(entry.get("id", ""))
+            cno = str(entry.get("collection_no", ""))
+            if nm == q_norm or (m_norm and nm == m_norm) or eid == q_norm or cno == q_norm:
+                return 0
+            if nm.startswith(q_norm) or (m_norm and nm.startswith(m_norm)):
+                return 1
+            if q_norm in nm or (m_norm and m_norm in nm):
+                return 2
+            return 9
+
+        matched = [
+            (s, e) for e in master_equips_catalog if (s := _score(e)) < 9
+        ]
+        matched.sort(
+            key=lambda pair: (
+                pair[0],
+                -int(pair[1].get("rarity", 0)),
+                int(pair[1].get("collection_no", 0)),
+            )
+        )
+        return [e for _, e in matched[:limit]]
+
+    @app.post("/api/support/ce-templates/auto-fetch")
+    def auto_fetch_ce_template(req: CeTemplateAutoFetchRequest):
+        query_name = req.name.strip()
+        resolved_id = req.atlas_id
+        resolved_name = query_name
+        if resolved_id is None:
+            alias_target = CE_COMMON_ALIASES.get(query_name, "")
+            candidates = [query_name] + ([alias_target] if alias_target else [])
+            # 1. Exact match in offline Master DB equips.json
+            hit: dict[str, Any] | None = None
+            for cand in candidates:
+                cn = cand.casefold()
+                hit = next(
+                    (e for e in master_equips_catalog if str(e.get("name", "")).casefold() == cn),
+                    None,
+                )
+                if hit is not None:
+                    break
+            # 2. Substring match (prefer higher rarity)
+            if hit is None:
+                subs = [
+                    e
+                    for e in master_equips_catalog
+                    if any(
+                        c.casefold() in str(e.get("name", "")).casefold()
+                        for c in candidates
+                        if c
+                    )
+                ]
+                if subs:
+                    subs.sort(
+                        key=lambda e: (
+                            -int(e.get("rarity", 0)),
+                            len(str(e.get("name", ""))),
+                            int(e.get("collection_no", 0)),
+                        )
+                    )
+                    hit = subs[0]
+            # 3. Online Atlas Academy CN basic_equip.json fallback if offline catalog absent
+            if hit is None and not master_equips_catalog:
+                try:
+                    req_basic = Request(
+                        "https://api.atlasacademy.io/export/CN/basic_equip.json",
+                        headers={"User-Agent": "fgo-maa/1.0"},
+                    )
+                    with urlopen(req_basic, timeout=15) as resp:
+                        online_eqs = json.loads(resp.read().decode("utf-8"))
+                    for cand in candidates:
+                        cn = cand.casefold()
+                        hit = next(
+                            (e for e in online_eqs if str(e.get("name", "")).casefold() == cn),
+                            None,
+                        )
+                        if hit is not None:
+                            break
+                    if hit is None:
+                        subs = [
+                            e
+                            for e in online_eqs
+                            if any(
+                                c.casefold() in str(e.get("name", "")).casefold()
+                                for c in candidates
+                                if c
+                            )
+                        ]
+                        if subs:
+                            hit = subs[0]
+                except Exception as exc:
+                    raise HTTPException(502, f"在线查询 Atlas 礼装库失败：{exc}") from exc
+            if hit is None:
+                raise HTTPException(404, f"未在图鉴中找到名为「{query_name}」的概念礼装")
+            resolved_id = int(hit["id"])
+            resolved_name = str(hit.get("name") or query_name).strip()
+
+        clean_name = _safe_ce_name(req.save_name.strip() or resolved_name)
+        face_url = f"https://static.atlasacademy.io/CN/EquipFaces/f_{resolved_id}0.png"
+        try:
+            img_req = Request(face_url, headers={"User-Agent": "fgo-maa/1.0"})
+            with urlopen(img_req, timeout=15) as resp:
+                raw_bytes = resp.read()
+        except Exception as exc:
+            raise HTTPException(
+                502, f"从 Atlas Academy 下载礼装卡面失败（ID={resolved_id}）：{exc}"
+            ) from exc
+
+        try:
+            crop = _crop_atlas_equip_face_720p(raw_bytes)
+        except ValueError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+        layout.user_ce_templates_dir.mkdir(parents=True, exist_ok=True)
+        out_path = layout.user_ce_templates_dir / f"{clean_name}.png"
+        if not cv2.imwrite(str(out_path), crop):
+            raise HTTPException(500, "保存自动生成的礼装模板失败")
+        return {
+            "name": clean_name,
+            "official_name": resolved_name,
+            "atlas_id": resolved_id,
+            "source": "custom",
+            "category": "custom",
+            "width": int(crop.shape[1]),
+            "height": int(crop.shape[0]),
+            "image_url": f"/api/support/ce-templates/image/custom/{quote(out_path.name)}",
+        }
+
+    @app.delete("/api/support/ce-templates/{name}")
+    def delete_custom_ce_template(name: str):
+        clean_name = _safe_ce_name(name)
+        target_path = layout.user_ce_templates_dir / f"{clean_name}.png"
+        if not target_path.is_file() or target_path.is_symlink():
+            raise HTTPException(404, "未找到该自定义礼装模板")
+        target_path.unlink()
+        return {"deleted": True, "name": clean_name}
+
+    # --- One-Click Game Launch (PlayCover CN FGO -> Home Screen) ---
+    @app.get("/api/device/launch-status")
+    def get_launch_status():
+        with launch_lock:
+            return dict(launch_state)
+
+    @app.post("/api/device/launch-game")
+    def trigger_launch_game():
+        with launch_lock:
+            if launch_state["status"] in ("launching", "waiting_window", "advancing_boot"):
+                return dict(launch_state)
+            launch_state.update(
+                status="launching",
+                message="正在启动 PlayCover 国服 FGO...",
+                entered_home=False,
+                taps_sent=0,
+                confirmations_clicked=0,
+                matched_keyword="",
+            )
+
+        def _launch_worker() -> None:
+            try:
+                _ensure_macos_display_init()
+                target = select_fgo_window(discover_playcover_windows())
+                if target is None or not target.playtools_address:
+                    if not launch_playcover_app("com.bilibili.fatego"):
+                        raise RuntimeError("拉起 PlayCover FGO 失败，请确认已安装国服 FGO")
+                    with launch_lock:
+                        launch_state.update(
+                            status="waiting_window",
+                            message="已拉起游戏，等待 PlayTools 就绪...",
+                        )
+                    target = wait_for_fgo_window(timeout_sec=45.0, poll_interval_sec=1.5)
+                if target is None or not target.playtools_address:
+                    raise RuntimeError("未检测到 PlayCover FGO 窗口或 PlayTools 地址")
+
+                time.sleep(1.5)
+                with launch_lock:
+                    launch_state.update(
+                        status="advancing_boot",
+                        message="已连接窗口，正在自动跳过片头/公告直至主界面...",
+                    )
+                ctrl, _ = connect_live_controller(
+                    mode=ControllerMode.HYBRID,
+                    window_id=target.window_id,
+                    playtools_address=target.playtools_address,
+                    uuid=target.bundle_id,
+                )
+
+                def _cap():
+                    if ctrl.post_screencap().wait().succeeded:
+                        return ctrl.cached_image
+                    return None
+
+                def _clk(x: int, y: int) -> bool:
+                    return bool(ctrl.post_click(x, y).wait().succeeded)
+
+                res = advance_boot_to_home(
+                    screencap_fn=_cap,
+                    click_fn=_clk,
+                    config=LaunchConfig(enter_home_timeout_sec=120.0, poll_interval_sec=2.0),
+                )
+                with launch_lock:
+                    launch_state.update(
+                        status="entered_home" if res.entered_home else "error",
+                        message=(
+                            f"已进入游戏主界面（{res.matched_keyword}）"
+                            if res.entered_home
+                            else res.reason
+                        ),
+                        entered_home=res.entered_home,
+                        taps_sent=res.taps_sent,
+                        confirmations_clicked=res.confirmations_clicked,
+                        matched_keyword=res.matched_keyword,
+                    )
+            except Exception as exc:
+                with launch_lock:
+                    launch_state.update(
+                        status="error",
+                        message=str(exc),
+                        entered_home=False,
+                    )
+
+        threading.Thread(target=_launch_worker, name="fgo-game-launcher", daemon=True).start()
+        with launch_lock:
+            return dict(launch_state)
 
     @app.get("/api/presets")
     def list_presets():
@@ -405,11 +1376,86 @@ def create_app(
             parsed = parse_chaldea_roster_json(req.data, catalog=catalog)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        cleared = 0
+        if req.mode == "overwrite":
+            cleared = roster_store.clear_servants()
+        purged = roster_store.purge_legacy_collection_no_rows(catalog)
         count = roster_store.bulk_upsert_servants(parsed)
+        bond_ces_imported = 0
+        if isinstance(req.data, dict):
+            cno_by_atlas_id = {
+                int(e["id"]): int(e["collection_no"])
+                for e in master_equips_catalog
+                if e.get("id") and e.get("collection_no")
+            }
+            parsed_ces = parse_chaldea_bond_ces_json(req.data, cno_by_atlas_id)
+            if parsed_ces:
+                roster_store.save_bond_ces(parsed_ces)
+                bond_ces_imported = sum(1 for ce in parsed_ces if ce.owned)
         return {
             "imported": count,
             "owned_count": sum(1 for item in parsed if item.owned),
+            "bond_ces_imported": bond_ces_imported,
+            "purged_legacy": purged,
+            "cleared_previous": cleared,
+            "mode": req.mode,
         }
+
+    @app.post("/api/roster/import-capture")
+    async def import_capture_roster(
+        request: FastAPIRequest,
+        mode: Literal["merge", "overwrite"] = Query(default="merge"),
+    ):
+        raw_body = await request.body()
+        if not raw_body or not raw_body.strip():
+            raise HTTPException(400, "抓包内容为空")
+        effective_mode = mode
+        capture_input: Any = raw_body
+        content_type = (request.headers.get("content-type") or "").lower()
+        if "application/json" in content_type:
+            try:
+                body_json = json.loads(raw_body.decode("utf-8"))
+            except Exception as exc:
+                raise HTTPException(400, f"JSON 解析失败：{exc}") from exc
+            if isinstance(body_json, dict) and "content" in body_json and "cache" not in body_json:
+                capture_input = body_json["content"]
+                req_mode = body_json.get("mode")
+                if req_mode in ("merge", "overwrite"):
+                    effective_mode = req_mode
+            else:
+                capture_input = body_json
+
+        try:
+            parsed_svts, parsed_ces = parse_fgo_capture_response(capture_input, catalog=catalog)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        cleared = 0
+        if effective_mode == "overwrite":
+            cleared = roster_store.clear_servants()
+        purged = roster_store.purge_legacy_collection_no_rows(catalog)
+        count = roster_store.bulk_upsert_servants(parsed_svts)
+        bond_ces_imported = 0
+        if parsed_ces:
+            roster_store.save_bond_ces(parsed_ces)
+            bond_ces_imported = sum(1 for ce in parsed_ces if ce.owned)
+        return {
+            "imported": count,
+            "owned_count": sum(1 for item in parsed_svts if item.owned),
+            "grand_count": sum(1 for item in parsed_svts if item.is_grand),
+            "bond_points_count": sum(1 for item in parsed_svts if item.bond_points > 0),
+            "bond_ces_imported": bond_ces_imported,
+            "purged_legacy": purged,
+            "cleared_previous": cleared,
+            "mode": effective_mode,
+        }
+
+    @app.delete("/api/roster/servants")
+    def clear_roster_servants(reset_bond_ces: bool = Query(default=False)):
+        cleared = roster_store.clear_servants()
+        if reset_bond_ces:
+            roster_store.reset_bond_ces()
+        return {"cleared": cleared, "reset_bond_ces": reset_bond_ces}
 
     @app.post("/api/roster/bond-up/{sn}")
     def bond_up_servant(sn: str, delta: int = Query(default=1, ge=1, le=15)):
@@ -461,10 +1507,13 @@ def create_app(
                 fetcher=atlas_fetcher,
             )
             if atlas_fetcher is None:
-                compact_file = atlas_dir / "compact_servants.json"
-                if compact_file.is_file():
-                    compact_file.unlink()
-                _load_local_atlas_cache()
+                build_master_database(
+                    atlas_dir=atlas_dir,
+                    output_dir=layout.master_db_dir,
+                    bbc_servant_path=bbc_svt_file if bbc_svt_file.is_file() else None,
+                    bbc_master_path=bbc_mc_file if bbc_mc_file.is_file() else None,
+                )
+                _hydrate_master_and_atlas(reload_catalog=True)
             return res
         except Exception as exc:
             raise HTTPException(502, f"Atlas CN sync failed: {exc}") from exc
@@ -483,15 +1532,15 @@ def create_app(
 
     @app.get("/api/stats/sessions")
     def sessions(limit: int = Query(default=20, ge=0)):
-        if not telemetry_db.exists():
+        if not layout.telemetry_db.exists():
             return []
-        with TelemetryStore(telemetry_db) as store:
+        with TelemetryStore(layout.telemetry_db) as store:
             return store.list_recent_sessions(limit=limit)
 
     @app.get("/api/stats/sessions/{session_id}")
     def session_detail(session_id: str):
-        if telemetry_db.exists():
-            with TelemetryStore(telemetry_db) as store:
+        if layout.telemetry_db.exists():
+            with TelemetryStore(layout.telemetry_db) as store:
                 try:
                     return store.get_session_summary(session_id)
                 except KeyError:
@@ -505,31 +1554,75 @@ def create_app(
             for p in create_default_task_registry().list_plugins()
         ]
 
-    anomaly_dir = log_dir / "anomalies"
+    @app.post("/api/tasks/dry-run")
+    def task_dry_run(req: TaskDryRunRequest):
+        registry = create_default_task_registry()
+        try:
+            plugin = registry.get(req.task_name)
+        except KeyError as exc:
+            raise HTTPException(404, f"Unknown task plugin: {req.task_name}") from exc
+        try:
+            if isinstance(plugin, LotteryTaskPlugin):
+                res = plugin.dry_run(
+                    LotteryConfig(
+                        target_boxes=int(req.params.get("target_boxes", 10)),
+                        reset_when_grand_prize_obtained=bool(
+                            req.params.get("reset_when_grand_prize_obtained", False)
+                        ),
+                        auto_open_gift_box=bool(req.params.get("auto_open_gift_box", True)),
+                    )
+                )
+                return res.model_dump(mode="json")
+            if isinstance(plugin, SkillUpgradeTaskPlugin):
+                raw_specs = req.params.get("targets") or ["normal:1:1->10"]
+                targets = tuple(parse_skill_target_spec_string(str(s)) for s in raw_specs)
+                res = plugin.dry_run(SkillUpgradeConfig(targets=targets))
+                return res.model_dump(mode="json")
+            return {"status": "preview_ready", "task": plugin.name, "metrics": {}}
+        except Exception as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    anomaly_dirs = [layout.log_dir / "anomalies"]
+    legacy_anomaly_dir = root / "debug/maa_logs/anomalies"
+    if log_dir is None and legacy_anomaly_dir != anomaly_dirs[0]:
+        anomaly_dirs.append(legacy_anomaly_dir)
 
     def anomaly_file(filename: str) -> Path:
         if "/" in filename or "\\" in filename or ".." in filename or not filename.endswith(".png"):
             raise HTTPException(400, "Expected a PNG basename")
-        path = anomaly_dir / filename
-        if path.is_symlink() or not path.is_file():
-            raise HTTPException(404, "Anomaly screenshot not found")
-        return path
+        for directory in anomaly_dirs:
+            path = directory / filename
+            if path.is_symlink():
+                raise HTTPException(404, "Anomaly screenshot not found")
+            if path.is_file():
+                return path
+        raise HTTPException(404, "Anomaly screenshot not found")
 
     @app.get("/api/anomalies")
     def anomalies():
         records = []
-        for path in anomaly_dir.glob("*.png"):
-            if path.is_symlink() or not path.is_file() or ".." in path.name:
+        seen_names: set[str] = set()
+        for directory in anomaly_dirs:
+            if not directory.is_dir():
                 continue
-            stat = path.stat()
-            records.append(
-                {
-                    "name": path.name,
-                    "size_bytes": stat.st_size,
-                    "modified_at": stat.st_mtime,
-                    "url": f"/api/anomalies/{quote(path.name)}",
-                }
-            )
+            for path in directory.glob("*.png"):
+                if (
+                    path.is_symlink()
+                    or not path.is_file()
+                    or ".." in path.name
+                    or path.name in seen_names
+                ):
+                    continue
+                seen_names.add(path.name)
+                stat = path.stat()
+                records.append(
+                    {
+                        "name": path.name,
+                        "size_bytes": stat.st_size,
+                        "modified_at": stat.st_mtime,
+                        "url": f"/api/anomalies/{quote(path.name)}",
+                    }
+                )
         return sorted(records, key=lambda item: item["modified_at"], reverse=True)
 
     @app.get("/api/anomalies/{filename:path}")

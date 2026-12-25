@@ -7,6 +7,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -23,9 +24,9 @@ HOME_SCREEN_KEYWORDS: tuple[str, ...] = (
     "助战选择",
     "队伍确认",
     "白纸化地球",
+    "冠位戴冠战",
     "上次执行",
     "开始任务",
-    "公告",
     "终端",
     "菜单",
 )
@@ -50,12 +51,21 @@ DIALOG_CONTEXT_KEYWORDS: tuple[str, ...] = (
     "下载",
     "资源",
     "数据",
-    "通知",
     "公告",
     "确认",
     "重试",
     "连接",
     "网络",
+)
+
+# Keywords indicating the game is actively loading/connecting (wait instead of spamming taps).
+LOADING_SCREEN_KEYWORDS: tuple[str, ...] = (
+    "重连中",
+    "连接中",
+    "加载中",
+    "下载中",
+    "CONNECTING",
+    "LOADING",
 )
 
 TITLE_TAP_POINT_720P: tuple[int, int] = (640, 560)
@@ -100,15 +110,14 @@ def classify_boot_screen(boxes: tuple[OcrBox, ...]) -> tuple[str, tuple[int, int
     has_dialog_cue = any(kw in full_text for kw in DIALOG_CONTEXT_KEYWORDS)
 
     if has_dialog_cue:
-        # Prefer right-side confirm/download buttons (y >= 360) before generic close buttons.
+        # Prefer confirm/download buttons; allow top-right/bottom '关闭' on announcement popups.
         candidates: list[tuple[int, OcrBox, str]] = []
         for box in boxes:
-            if box.y < 320:
-                continue
             cleaned = box.text.strip()
             for rank, kw in enumerate(CONFIRM_BUTTON_KEYWORDS):
                 if kw == cleaned or (len(cleaned) <= 6 and kw in cleaned):
-                    candidates.append((rank, box, kw))
+                    if box.y >= 320 or kw in ("关闭", "跳过"):
+                        candidates.append((rank, box, kw))
                     break
         if candidates:
             candidates.sort(key=lambda item: (item[0], -item[1].x))
@@ -119,6 +128,10 @@ def classify_boot_screen(boxes: tuple[OcrBox, ...]) -> tuple[str, tuple[int, int
         if kw in full_text:
             return "home", None, kw
 
+    for kw in LOADING_SCREEN_KEYWORDS:
+        if kw in full_text:
+            return "wait", None, kw
+
     return "tap", TITLE_TAP_POINT_720P, "title_advance"
 
 
@@ -127,27 +140,40 @@ def launch_playcover_app(
     *,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> bool:
-    """Ask macOS LaunchServices to open the PlayCover-wrapped iOS app by bundle ID."""
-    try:
-        proc = runner(
-            ["open", "-b", bundle_id],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-        if proc.returncode == 0:
-            return True
-        logger.warning(
-            "open -b %s returned %d: %s",
-            bundle_id,
-            proc.returncode,
-            (proc.stderr or "").strip(),
-        )
-        return False
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning("Failed to launch %s: %s", bundle_id, exc)
-        return False
+    """Open the PlayCover-wrapped iOS app via its container path or LaunchServices bundle ID."""
+    app_bundle = (
+        Path.home()
+        / "Library"
+        / "Containers"
+        / "io.playcover.PlayCover"
+        / "Applications"
+        / f"{bundle_id}.app"
+    )
+    commands: list[list[str]] = []
+    if app_bundle.exists():
+        commands.append(["open", "-a", str(app_bundle)])
+    commands.append(["open", "-b", bundle_id])
+
+    for cmd in commands:
+        try:
+            proc = runner(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            if proc.returncode == 0:
+                return True
+            logger.warning(
+                "%s returned %d: %s",
+                " ".join(cmd),
+                proc.returncode,
+                (proc.stderr or "").strip(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("Failed to run %s: %s", " ".join(cmd), exc)
+    return False
 
 
 def wait_for_fgo_window(
@@ -188,7 +214,11 @@ def advance_boot_to_home(
     confirms = 0
 
     while True:
-        frame = screencap_fn()
+        try:
+            frame = screencap_fn()
+        except Exception as exc:
+            logger.debug("Transient screencap error during boot: %s", exc)
+            frame = None
         if frame is not None and frame.size:
             boxes = engine.recognize(frame)
             action, point, cue = classify_boot_screen(boxes)
@@ -200,7 +230,9 @@ def advance_boot_to_home(
                     confirmations_clicked=confirms,
                     matched_keyword=cue,
                 )
-            if action == "confirm" and point is not None:
+            if action == "wait":
+                logger.debug("Boot screen loading (%s), waiting...", cue)
+            elif action == "confirm" and point is not None:
                 logger.info("Clicking boot confirmation (%s) at %s", cue, point)
                 if click_fn(*point):
                     confirms += 1

@@ -1,61 +1,164 @@
 import {
+  AlertTriangle,
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   Check,
   CloudDownload,
   Crown,
   Database,
+  FileCode2,
   Heart,
   Plus,
   Search,
   Sparkles,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import type { OwnedServantRecord, RosterResponse } from '../types';
+import { loadPersisted, savePersisted } from '../utils/persist';
+import { BondDetailModal, computeServantBondToNext } from './BondDetailModal';
 
 interface Props {
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
-const CLASSES = [
-  '全部',
-  'Saber',
-  'Archer',
-  'Lancer',
-  'Rider',
-  'Caster',
-  'Assassin',
-  'Berserker',
-  'Ruler',
-  'Avenger',
-  'MoonCancer',
-  'AlterEgo',
-  'Foreigner',
-  'Pretender',
-  'Beast',
-  'Shielder',
+const CLASS_TABS: { value: string; label: string }[] = [
+  { value: '全部', label: '全部' },
+  { value: 'Saber', label: '剑' },
+  { value: 'Archer', label: '弓' },
+  { value: 'Lancer', label: '枪' },
+  { value: 'Rider', label: '骑' },
+  { value: 'Caster', label: '术' },
+  { value: 'Assassin', label: '杀' },
+  { value: 'Berserker', label: '狂' },
+  { value: 'Shielder', label: '盾' },
+  { value: 'Ruler', label: '裁' },
+  { value: 'Avenger', label: '仇' },
+  { value: 'MoonCancer', label: '月' },
+  { value: 'AlterEgo', label: '丑' },
+  { value: 'Foreigner', label: '降' },
+  { value: 'Pretender', label: '伪' },
+  { value: 'Beast', label: '兽' },
 ];
 
+const RARITY_OPTIONS = [5, 4, 3, 2, 1, 0];
+
+type RosterBondFilter = 'all' | '0to5' | '6to8' | '9' | '10to14' | '15' | 'uncapped' | 'capped';
+type RosterSortOrder = 'id_asc' | 'id_desc' | 'bond_desc' | 'bond_asc' | 'bond_next_asc';
+
+const BOND_OPTIONS: { value: RosterBondFilter; label: string }[] = [
+  { value: 'all', label: '全部羁绊' },
+  { value: '0to5', label: '0~5 绊' },
+  { value: '6to8', label: '6~8 绊' },
+  { value: '9', label: '9 绊' },
+  { value: '10to14', label: '10~14 绊' },
+  { value: '15', label: '满 15 绊' },
+  { value: 'uncapped', label: '未满当前上限' },
+  { value: 'capped', label: '已满当前上限' },
+];
+
+const SORT_OPTIONS: { value: RosterSortOrder; label: string }[] = [
+  { value: 'id_asc', label: 'ID 升序' },
+  { value: 'id_desc', label: 'ID 降序' },
+  { value: 'bond_desc', label: '羁绊降序' },
+  { value: 'bond_asc', label: '羁绊升序' },
+  { value: 'bond_next_asc', label: '距升级最近' },
+];
+
+const ROSTER_UI_KEY = 'fgo_maa_ui_v1_roster';
+
+interface RosterUiState {
+  query: string;
+  ownership: 'all' | 'owned' | 'unowned' | 'grand';
+  clsFilter: string;
+  rarityFilter: number | null;
+  bondFilter: RosterBondFilter;
+  sortOrder: RosterSortOrder;
+}
+
 export function RosterTab({ onNotify }: Props) {
+  const initialUi = useMemo(() => {
+    const raw = loadPersisted<Record<string, unknown>>(ROSTER_UI_KEY, {});
+    const validBonds: RosterBondFilter[] = [
+      'all',
+      '0to5',
+      '6to8',
+      '9',
+      '10to14',
+      '15',
+      'uncapped',
+      'capped',
+    ];
+    const validSorts: RosterSortOrder[] = [
+      'id_asc',
+      'id_desc',
+      'bond_desc',
+      'bond_asc',
+      'bond_next_asc',
+    ];
+    const bVal = validBonds.includes(raw.bondFilter as RosterBondFilter)
+      ? (raw.bondFilter as RosterBondFilter)
+      : 'all';
+    const sVal = validSorts.includes(raw.sortOrder as RosterSortOrder)
+      ? (raw.sortOrder as RosterSortOrder)
+      : 'id_asc';
+    return {
+      query: typeof raw.query === 'string' ? raw.query : '',
+      ownership:
+        raw.ownership === 'owned' || raw.ownership === 'unowned' || raw.ownership === 'grand'
+          ? raw.ownership
+          : 'all',
+      clsFilter: typeof raw.clsFilter === 'string' ? raw.clsFilter : '全部',
+      rarityFilter: typeof raw.rarityFilter === 'number' ? raw.rarityFilter : null,
+      bondFilter: bVal,
+      sortOrder: sVal,
+    } as RosterUiState;
+  }, []);
+
   const [data, setData] = useState<RosterResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncingAtlas, setSyncingAtlas] = useState(false);
 
-  // Filters
-  const [query, setQuery] = useState('');
-  const [ownership, setOwnership] = useState<'all' | 'owned' | 'unowned' | 'grand'>('all');
-  const [clsFilter, setClsFilter] = useState('全部');
-  const [rarityFilter, setRarityFilter] = useState<number | null>(null);
-  const [bondFilter, setBondFilter] = useState<'all' | 'lt9' | '9to14' | '15'>('all');
+  // Filters (persisted across tab switches & reloads)
+  const [query, setQuery] = useState(initialUi.query);
+  const [ownership, setOwnership] = useState<'all' | 'owned' | 'unowned' | 'grand'>(
+    initialUi.ownership
+  );
+  const [clsFilter, setClsFilter] = useState(initialUi.clsFilter);
+  const [rarityFilter, setRarityFilter] = useState<number | null>(initialUi.rarityFilter);
+  const [bondFilter, setBondFilter] = useState<RosterBondFilter>(initialUi.bondFilter);
+  const [sortOrder, setSortOrder] = useState<RosterSortOrder>(initialUi.sortOrder);
   const [visibleLimit, setVisibleLimit] = useState(60);
+
+  useEffect(() => {
+    savePersisted<RosterUiState>(ROSTER_UI_KEY, {
+      query,
+      ownership,
+      clsFilter,
+      rarityFilter,
+      bondFilter,
+      sortOrder,
+    });
+  }, [query, ownership, clsFilter, rarityFilter, bondFilter, sortOrder]);
 
   // Modals
   const [editing, setEditing] = useState<OwnedServantRecord | null>(null);
+  const [bondDetailServant, setBondDetailServant] = useState<OwnedServantRecord | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
+  const [importSource, setImportSource] = useState<'capture' | 'chaldea'>('capture');
+  const [importMode, setImportMode] = useState<'merge' | 'overwrite'>('merge');
   const [importJsonText, setImportJsonText] = useState('');
+  const [captureFile, setCaptureFile] = useState<File | null>(null);
+  const [captureText, setCaptureText] = useState('');
   const [importing, setImporting] = useState(false);
+  const [showClearModal, setShowClearModal] = useState(false);
+  const [clearConfirmChecked, setClearConfirmChecked] = useState(false);
+  const [clearResetBondCes, setClearResetBondCes] = useState(false);
+  const [clearing, setClearing] = useState(false);
 
   const loadRoster = useCallback(async () => {
     setLoading(true);
@@ -85,17 +188,61 @@ export function RosterTab({ onNotify }: Props) {
           return false;
         }
         if (rarityFilter !== null && s.rarity !== rarityFilter) return false;
-        if (bondFilter === 'lt9' && s.bond_level >= 9) return false;
-        if (bondFilter === '9to14' && (s.bond_level < 9 || s.bond_level > 14)) return false;
+        const isCapped = s.bond_capped || s.bond_level >= 15;
+        if (bondFilter === '0to5' && s.bond_level > 5) return false;
+        if (bondFilter === '6to8' && (s.bond_level < 6 || s.bond_level > 8)) return false;
+        if (bondFilter === '9' && s.bond_level !== 9) return false;
+        if (bondFilter === '10to14' && (s.bond_level < 10 || s.bond_level > 14)) return false;
         if (bondFilter === '15' && s.bond_level < 15) return false;
+        if (bondFilter === 'uncapped' && (!s.owned || isCapped)) return false;
+        if (bondFilter === 'capped' && (!s.owned || !isCapped)) return false;
         if (q) {
           const hay = `${s.name} ${s.sn} ${s.servant_class} ${s.traits.join(' ')}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
       })
-      .sort((a, b) => Number(b.owned) - Number(a.owned) || b.rarity - a.rarity || b.bond_level - a.bond_level);
-  }, [data, query, ownership, clsFilter, rarityFilter, bondFilter]);
+      .sort((a, b) => {
+        const aNo = a.collection_no || 999999;
+        const bNo = b.collection_no || 999999;
+        if (sortOrder === 'id_desc') {
+          if (a.collection_no && b.collection_no) return b.collection_no - a.collection_no;
+          if (a.collection_no) return -1;
+          if (b.collection_no) return 1;
+          return Number(b.sn) - Number(a.sn);
+        }
+        if (sortOrder === 'bond_desc') {
+          if (a.owned !== b.owned) return a.owned ? -1 : 1;
+          if (a.bond_level !== b.bond_level) return b.bond_level - a.bond_level;
+          const aPts = a.bond_points ?? 0;
+          const bPts = b.bond_points ?? 0;
+          if (aPts !== bPts) return bPts - aPts;
+          return aNo - bNo;
+        }
+        if (sortOrder === 'bond_asc') {
+          if (a.owned !== b.owned) return a.owned ? -1 : 1;
+          if (a.bond_level !== b.bond_level) return a.bond_level - b.bond_level;
+          const aPts = a.bond_points ?? 0;
+          const bPts = b.bond_points ?? 0;
+          if (aPts !== bPts) return aPts - bPts;
+          return aNo - bNo;
+        }
+        if (sortOrder === 'bond_next_asc') {
+          if (a.owned !== b.owned) return a.owned ? -1 : 1;
+          const aCap = a.bond_capped || a.bond_level >= 15;
+          const bCap = b.bond_capped || b.bond_level >= 15;
+          const aNext = aCap ? null : computeServantBondToNext(a);
+          const bNext = bCap ? null : computeServantBondToNext(b);
+          const aValid = aNext !== null && aNext > 0;
+          const bValid = bNext !== null && bNext > 0;
+          if (aValid !== bValid) return aValid ? -1 : 1;
+          if (aValid && bValid && aNext !== bNext) return aNext! - bNext!;
+          if (a.bond_level !== b.bond_level) return b.bond_level - a.bond_level;
+          return aNo - bNo;
+        }
+        return aNo - bNo || Number(a.sn) - Number(b.sn);
+      });
+  }, [data, query, ownership, clsFilter, rarityFilter, bondFilter, sortOrder]);
 
   const handleQuickToggleOwned = async (svt: OwnedServantRecord, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -172,15 +319,65 @@ export function RosterTab({ onNotify }: Props) {
     setImporting(true);
     try {
       const parsed = JSON.parse(importJsonText);
-      const res = await api.importChaldeaRoster(parsed);
+      const res = await api.importChaldeaRoster(parsed, importMode);
       setShowImportModal(false);
       setImportJsonText('');
       await loadRoster();
-      onNotify(`成功导入 ${res.imported} 条从者记录（已拥有 ${res.owned_count} 名）`);
+      const ceMsg =
+        res.bond_ces_imported && res.bond_ces_imported > 0
+          ? `，同步 ${res.bond_ces_imported} 张羁绊礼装`
+          : '';
+      const modeLabel = importMode === 'overwrite' ? '已覆盖导入' : '已合并导入';
+      onNotify(`${modeLabel} ${res.imported} 条从者记录（已拥有 ${res.owned_count} 名${ceMsg}）`);
     } catch (err) {
       onNotify(`Chaldea JSON 导入失败：${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleImportCapture = async () => {
+    const payload = captureFile ?? captureText.trim();
+    if (!payload) return;
+    setImporting(true);
+    try {
+      const res = await api.importCaptureRoster(payload, importMode);
+      setShowImportModal(false);
+      setCaptureFile(null);
+      setCaptureText('');
+      await loadRoster();
+      const ceMsg =
+        res.bond_ces_imported && res.bond_ces_imported > 0
+          ? `，${res.bond_ces_imported} 张羁绊礼装`
+          : '';
+      const ptsMsg =
+        res.bond_points_count && res.bond_points_count > 0
+          ? `，含 ${res.bond_points_count} 名精确羁绊点数`
+          : '';
+      const modeLabel = importMode === 'overwrite' ? '抓包覆盖导入' : '抓包合并导入';
+      onNotify(`${modeLabel}完成：${res.owned_count} 名已拥有从者${ptsMsg}${ceMsg}`);
+    } catch (err) {
+      onNotify(`抓包响应导入失败：${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleClearRoster = async () => {
+    setClearing(true);
+    try {
+      const res = await api.clearRoster(clearResetBondCes);
+      setShowClearModal(false);
+      setClearConfirmChecked(false);
+      setClearResetBondCes(false);
+      await loadRoster();
+      onNotify(
+        `已清空 ${res.cleared} 条个人从者仓库记录${res.reset_bond_ces ? '（羁绊礼装库已重置为默认）' : ''}`
+      );
+    } catch (err) {
+      onNotify(`清空失败：${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      setClearing(false);
     }
   };
 
@@ -223,11 +420,25 @@ export function RosterTab({ onNotify }: Props) {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setShowImportModal(true)}
+              onClick={() => {
+                setImportSource('capture');
+                setShowImportModal(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+            >
+              <FileCode2 className="h-3.5 w-3.5" />
+              导入抓包响应（含精确羁绊）
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setImportSource('chaldea');
+                setShowImportModal(true);
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
             >
               <Upload className="h-3.5 w-3.5" />
-              导入 Chaldea 练度 JSON
+              导入 Chaldea JSON
             </button>
             <button
               type="button"
@@ -261,80 +472,176 @@ export function RosterTab({ onNotify }: Props) {
         )}
       </div>
 
-      {/* Filter Bar */}
-      <div className="panel-card flex flex-wrap items-center gap-2.5 rounded-xl p-3.5 text-xs">
-        <div className="relative min-w-52 flex-1">
-          <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
-          <input
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setVisibleLimit(60);
-            }}
-            placeholder="搜索从者名、SN、职阶或特性（如 善 / 秩序 / 王 / 神性）..."
-            className="chaldea-input w-full py-1.5 pl-8 text-xs"
-          />
+      {/* Unified Click-Pill Filter Bar (Item #2) */}
+      <div className="panel-card space-y-2.5 rounded-xl p-3.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-52 flex-1">
+            <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <input
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setVisibleLimit(60);
+              }}
+              placeholder="搜索从者名、SN、职阶或特性（如 善 / 秩序 / 王 / 神性）..."
+              className="chaldea-input w-full py-1.5 pl-8 text-xs"
+            />
+          </div>
+
+          <div className="flex flex-wrap gap-1">
+            {(
+              [
+                ['all', '全部'],
+                ['owned', '已拥有'],
+                ['unowned', '未拥有'],
+                ['grand', '已戴冠'],
+              ] as const
+            ).map(([val, lbl]) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => {
+                  setOwnership(val);
+                  setVisibleLimit(60);
+                }}
+                className={`rounded-lg border px-2.5 py-1.5 font-medium transition ${
+                  ownership === val
+                    ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="mr-0.5 text-[11px] font-semibold text-[var(--text-muted)]">排序</span>
+            {SORT_OPTIONS.map((opt) => {
+              const active = sortOrder === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setSortOrder(opt.value)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                    active
+                      ? 'border-sky-400/70 bg-sky-500/20 text-sky-200'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {opt.value.endsWith('asc') ? (
+                    <ArrowUpNarrowWide className="h-3 w-3" />
+                  ) : (
+                    <ArrowDownWideNarrow className="h-3 w-3" />
+                  )}
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        <div className="flex gap-1">
-          {(
-            [
-              ['all', '全部'],
-              ['owned', '已拥有'],
-              ['unowned', '未拥有'],
-              ['grand', '已戴冠'],
-            ] as const
-          ).map(([val, lbl]) => (
+        {/* Class Pills (matching ServantPickerModal) */}
+        <div className="flex flex-wrap items-center gap-1 border-t border-[var(--border-hairline)] pt-2">
+          <span className="mr-1 text-[11px] font-semibold text-[var(--text-muted)]">职阶</span>
+          {CLASS_TABS.map((t) => {
+            const active = clsFilter === t.value;
+            return (
+              <button
+                key={t.value}
+                type="button"
+                onClick={() => {
+                  setClsFilter(t.value);
+                  setVisibleLimit(60);
+                }}
+                className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${
+                  active
+                    ? 'border-sky-400/70 bg-sky-500/20 text-sky-200'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Rarity + Bond Level Pills */}
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-[var(--border-hairline)] pt-2">
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="mr-1 text-[11px] font-semibold text-[var(--text-muted)]">星级</span>
             <button
-              key={val}
               type="button"
-              onClick={() => setOwnership(val)}
-              className={`rounded-lg border px-2.5 py-1.5 font-medium ${
-                ownership === val
-                  ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+              onClick={() => {
+                setRarityFilter(null);
+                setVisibleLimit(60);
+              }}
+              className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${
+                rarityFilter === null
+                  ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
-              {lbl}
+              全部
             </button>
-          ))}
+            {RARITY_OPTIONS.map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => {
+                  setRarityFilter(r);
+                  setVisibleLimit(60);
+                }}
+                className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${
+                  rarityFilter === r
+                    ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                ★{r}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1">
+            <span className="mr-1 text-[11px] font-semibold text-[var(--text-muted)]">羁绊</span>
+            {BOND_OPTIONS.map((b) => (
+              <button
+                key={b.value}
+                type="button"
+                onClick={() => {
+                  setBondFilter(b.value);
+                  setVisibleLimit(60);
+                }}
+                className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${
+                  bondFilter === b.value
+                    ? 'border-rose-400/65 bg-rose-500/20 text-rose-200'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {b.label}
+              </button>
+            ))}
+          </div>
+
+          {(query || ownership !== 'all' || clsFilter !== '全部' || rarityFilter !== null || bondFilter !== 'all') && (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery('');
+                setOwnership('all');
+                setClsFilter('全部');
+                setRarityFilter(null);
+                setBondFilter('all');
+                setVisibleLimit(60);
+              }}
+              className="ml-auto text-[11px] text-[var(--text-muted)] hover:text-sky-300"
+            >
+              重置筛选
+            </button>
+          )}
         </div>
-
-        <select
-          value={clsFilter}
-          onChange={(e) => setClsFilter(e.target.value)}
-          className="chaldea-input py-1.5 text-xs"
-        >
-          {CLASSES.map((c) => (
-            <option key={c} value={c}>
-              职阶：{c}
-            </option>
-          ))}
-        </select>
-
-        <select
-          value={rarityFilter === null ? '' : String(rarityFilter)}
-          onChange={(e) => setRarityFilter(e.target.value === '' ? null : Number(e.target.value))}
-          className="chaldea-input py-1.5 text-xs"
-        >
-          <option value="">全部星级</option>
-          {[5, 4, 3, 2, 1, 0].map((r) => (
-            <option key={r} value={r}>
-              ★{r}
-            </option>
-          ))}
-        </select>
-
-        <select
-          value={bondFilter}
-          onChange={(e) => setBondFilter(e.target.value as 'all' | 'lt9' | '9to14' | '15')}
-          className="chaldea-input py-1.5 text-xs"
-        >
-          <option value="all">全部羁绊</option>
-          <option value="lt9">低于 9 绊 (0-8)</option>
-          <option value="9to14">9 ~ 14 绊</option>
-          <option value="15">已满 15 绊</option>
-        </select>
       </div>
 
       {/* Servant Grid */}
@@ -419,9 +726,18 @@ export function RosterTab({ onNotify }: Props) {
                         <span className="rounded bg-slate-900/70 px-1.5 py-0.5 font-semibold text-amber-300">
                           宝{s.np_level}
                         </span>
-                        <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-semibold text-rose-300">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setBondDetailServant(s);
+                          }}
+                          title="点击查看羁绊进度与升至 15 绊逐级所需"
+                          className="rounded bg-rose-500/18 px-1.5 py-0.5 font-semibold text-rose-300 ring-1 ring-rose-400/30 transition hover:bg-rose-500/30 hover:text-rose-100"
+                        >
                           绊{s.bond_level}
-                        </span>
+                          {(s.bond_level >= 15 || s.bond_capped) && ' 满'}
+                        </button>
                         <span className="font-mono text-[var(--text-secondary)]">
                           {s.skills.join('/')}
                         </span>
@@ -472,6 +788,26 @@ export function RosterTab({ onNotify }: Props) {
         </>
       )}
 
+      {/* Tucked-away Danger Zone Footer (Item #4: isolated from frequent buttons) */}
+      <div className="mt-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/20 bg-rose-950/10 px-4 py-3 text-xs">
+        <div className="text-[var(--text-muted)]">
+          <span className="font-semibold text-rose-300/90">危险操作区：</span>
+          需要重新整理个人仓库时，可在此清空已保存的个人从者练度（不影响基础图鉴总库）。
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setClearConfirmChecked(false);
+            setClearResetBondCes(false);
+            setShowClearModal(true);
+          }}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/40 bg-rose-500/12 px-3 py-1.5 text-xs font-semibold text-rose-300 transition hover:bg-rose-500/25"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          清空个人仓库数据
+        </button>
+      </div>
+
       {/* Servant Edit Modal */}
       {editing && (
         <div
@@ -491,13 +827,23 @@ export function RosterTab({ onNotify }: Props) {
                   </span>
                 </h3>
               </div>
-              <button
-                type="button"
-                onClick={() => setEditing(null)}
-                className="rounded p-1 text-slate-400 hover:text-white"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBondDetailServant(editing)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-400/45 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25"
+                >
+                  <Heart className="h-3 w-3" />
+                  羁绊升级明细
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditing(null)}
+                  className="rounded p-1 text-slate-400 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
             <div className="mt-4 space-y-3 text-xs">
@@ -524,6 +870,15 @@ export function RosterTab({ onNotify }: Props) {
                   />
                   <Crown className="h-3.5 w-3.5" />
                   已戴冠（冠位从者）
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2 text-amber-200">
+                  <input
+                    type="checkbox"
+                    checked={editing.bond_capped || editing.bond_level >= 15}
+                    disabled={editing.bond_level >= 15}
+                    onChange={(e) => setEditing({ ...editing, bond_capped: e.target.checked })}
+                  />
+                  已满当前羁绊（配队计算收益为 0）
                 </label>
               </div>
 
@@ -706,7 +1061,15 @@ export function RosterTab({ onNotify }: Props) {
         </div>
       )}
 
-      {/* Import Chaldea JSON Modal */}
+      {/* Bond Detail Secondary Popup Modal */}
+      {bondDetailServant && (
+        <BondDetailModal
+          servant={bondDetailServant}
+          onClose={() => setBondDetailServant(null)}
+        />
+      )}
+
+      {/* Import Roster Modal (FGO Capture Response OR Chaldea JSON) */}
       {showImportModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
@@ -717,7 +1080,7 @@ export function RosterTab({ onNotify }: Props) {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold">导入 Chaldea 个人从者练度 JSON</h3>
+              <h3 className="text-sm font-semibold">导入个人从者与羁绊数据</h3>
               <button
                 type="button"
                 onClick={() => setShowImportModal(false)}
@@ -726,39 +1089,237 @@ export function RosterTab({ onNotify }: Props) {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <p className="mt-1 text-xs text-[var(--text-secondary)]">
-              支持 Chaldea App 导出的账户 JSON（含 <code>servants</code> / <code>users[].servants</code>），自动解析等级、宝具、羁绊、主被动技能与芙芙值。
-            </p>
-            <div className="mt-3">
-              <input
-                type="file"
-                accept=".json,application/json"
-                onChange={(e) => handleFileUpload(e.target.files?.[0] ?? null)}
-                className="text-xs text-[var(--text-secondary)]"
-              />
-            </div>
-            <textarea
-              value={importJsonText}
-              onChange={(e) => setImportJsonText(e.target.value)}
-              rows={8}
-              placeholder='{"servants": {"2300500": {"obtain": true, "lv": 120, "np": 5, "bond": 8, "skills": [10,10,10], "grand": true}}}'
-              className="chaldea-input mt-3 w-full font-mono text-xs"
-            />
-            <div className="mt-4 flex justify-end gap-2">
+
+            {/* Source Tabs: FGO Capture vs Chaldea JSON */}
+            <div className="mt-3 grid grid-cols-2 gap-1.5 rounded-xl bg-slate-950/60 p-1 text-xs">
               <button
                 type="button"
-                onClick={() => setShowImportModal(false)}
-                className="panel-subtle rounded-lg px-3.5 py-2 text-xs"
+                onClick={() => setImportSource('capture')}
+                className={`rounded-lg py-1.5 font-semibold transition ${
+                  importSource === 'capture'
+                    ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/50'
+                    : 'text-[var(--text-secondary)] hover:text-white'
+                }`}
+              >
+                抓包响应（推荐 · 含精确羁绊值）
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportSource('chaldea')}
+                className={`rounded-lg py-1.5 font-semibold transition ${
+                  importSource === 'chaldea'
+                    ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
+                    : 'text-[var(--text-secondary)] hover:text-white'
+                }`}
+              >
+                Chaldea 练度 JSON
+              </button>
+            </div>
+
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setImportMode('merge')}
+                className={`rounded-xl border p-2.5 text-left transition ${
+                  importMode === 'merge'
+                    ? 'border-sky-400/70 bg-sky-500/18 text-sky-100'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 text-[var(--text-secondary)]'
+                }`}
+              >
+                <div className="text-xs font-bold">合并更新（推荐）</div>
+                <div className="mt-0.5 text-[11px] opacity-80">
+                  更新导入文件中包含的从者，保留其他手动修改记录
+                </div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportMode('overwrite')}
+                className={`rounded-xl border p-2.5 text-left transition ${
+                  importMode === 'overwrite'
+                    ? 'border-amber-400/70 bg-amber-500/18 text-amber-100'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 text-[var(--text-secondary)]'
+                }`}
+              >
+                <div className="text-xs font-bold">完全覆盖</div>
+                <div className="mt-0.5 text-[11px] opacity-80">
+                  先清空原有个人从者记录，再按本次文件完整重建
+                </div>
+              </button>
+            </div>
+
+            {importMode === 'overwrite' && (
+              <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-amber-400/40 bg-amber-500/12 px-3 py-1.5 text-[11px] text-amber-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                覆盖模式会清空原有个人练度后再写入，请确认文件包含完整的账号数据。
+              </div>
+            )}
+
+            {importSource === 'capture' ? (
+              <div className="mt-3 space-y-2.5">
+                <p className="text-xs text-[var(--text-secondary)]">
+                  直接选择 FGO 登录抓包响应文件（如 <code>stream-response.txt</code>，自动兼容 Base64、URL 编码与已解码 JSON），一步导入全部练度、冠位、羁绊礼装与<strong>精确到个位数的羁绊点数</strong>。
+                </p>
+                <div className="rounded-xl border border-dashed border-emerald-400/40 bg-emerald-950/15 p-3">
+                  <input
+                    type="file"
+                    accept=".txt,.json,text/plain,application/json"
+                    onChange={(e) => setCaptureFile(e.target.files?.[0] ?? null)}
+                    className="w-full text-xs text-[var(--text-secondary)]"
+                  />
+                  {captureFile && (
+                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-emerald-200">
+                      <span>
+                        已选文件：<strong>{captureFile.name}</strong>（
+                        {(captureFile.size / 1024 / 1024).toFixed(2)} MB）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCaptureFile(null)}
+                        className="text-rose-300 hover:underline"
+                      >
+                        移除
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {!captureFile && (
+                  <textarea
+                    value={captureText}
+                    onChange={(e) => setCaptureText(e.target.value)}
+                    rows={4}
+                    placeholder="大文件（>1MB）建议直接点上方选文件上传，避免卡顿；小片段也可直接粘贴 Base64 或解码 JSON..."
+                    className="chaldea-input w-full font-mono text-xs"
+                  />
+                )}
+                <div className="mt-4 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowImportModal(false)}
+                    className="panel-subtle rounded-lg px-3.5 py-2 text-xs"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importing || (!captureFile && !captureText.trim())}
+                    onClick={handleImportCapture}
+                    className={`rounded-lg px-4 py-2 text-xs font-bold disabled:opacity-40 ${
+                      importMode === 'overwrite'
+                        ? 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+                        : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                    }`}
+                  >
+                    {importing
+                      ? '正在解析抓包...'
+                      : importMode === 'overwrite'
+                        ? '确认覆盖导入抓包'
+                        : '确认合并导入抓包'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-3">
+                <p className="text-xs text-[var(--text-secondary)]">
+                  支持 Chaldea App 导出的账户 JSON（含 <code>servants</code> / <code>users[].servants</code>），自动解析等级、宝具、羁绊等级、主被动技能与芙芙值。
+                </p>
+                <div className="mt-3">
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={(e) => handleFileUpload(e.target.files?.[0] ?? null)}
+                    className="text-xs text-[var(--text-secondary)]"
+                  />
+                </div>
+                <textarea
+                  value={importJsonText}
+                  onChange={(e) => setImportJsonText(e.target.value)}
+                  rows={6}
+                  placeholder='{"servants": {"2300500": {"obtain": true, "lv": 120, "np": 5, "bond": 8, "skills": [10,10,10], "grand": true}}}'
+                  className="chaldea-input mt-3 w-full font-mono text-xs"
+                />
+                <div className="mt-4 flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowImportModal(false)}
+                    className="panel-subtle rounded-lg px-3.5 py-2 text-xs"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importing || !importJsonText.trim()}
+                    onClick={handleImportChaldea}
+                    className={`rounded-lg px-4 py-2 text-xs font-bold disabled:opacity-40 ${
+                      importMode === 'overwrite'
+                        ? 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+                        : 'bg-sky-500 text-slate-950 hover:bg-sky-400'
+                    }`}
+                  >
+                    {importing
+                      ? '导入中...'
+                      : importMode === 'overwrite'
+                        ? '确认覆盖导入'
+                        : '确认合并导入'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Clear Roster Double-Safety Confirmation Modal (Item #4) */}
+      {showClearModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          onClick={() => setShowClearModal(false)}
+        >
+          <div
+            className="panel-card w-full max-w-md rounded-2xl border-rose-500/50 p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2 text-base font-bold text-rose-300">
+              <AlertTriangle className="h-5 w-5 shrink-0" />
+              确认清空个人从者仓库
+            </div>
+            <p className="mt-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+              此操作将删除本地 <code>user_data/roster.db</code> 中保存的所有个人拥有状态、等级、羁绊、主被动技能与戴冠标记，且无法撤销（基础图鉴总库与头像不受影响）。
+            </p>
+            <div className="mt-4 space-y-2.5 rounded-xl border border-rose-400/30 bg-rose-950/20 p-3 text-xs">
+              <label className="flex cursor-pointer items-center gap-2 font-semibold text-rose-200">
+                <input
+                  type="checkbox"
+                  checked={clearConfirmChecked}
+                  onChange={(e) => setClearConfirmChecked(e.target.checked)}
+                  className="h-4 w-4 accent-rose-500"
+                />
+                我已确认要清空当前所有个人从者练度记录
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={clearResetBondCes}
+                  onChange={(e) => setClearResetBondCes(e.target.checked)}
+                  className="h-4 w-4 accent-amber-400"
+                />
+                同时将个人羁绊礼装库恢复为默认勾选状态
+              </label>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowClearModal(false)}
+                className="panel-subtle rounded-lg px-4 py-1.5 text-xs font-medium"
               >
                 取消
               </button>
               <button
                 type="button"
-                disabled={importing || !importJsonText.trim()}
-                onClick={handleImportChaldea}
-                className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-40"
+                disabled={!clearConfirmChecked || clearing}
+                onClick={handleClearRoster}
+                className="rounded-lg bg-rose-500 px-4 py-1.5 text-xs font-bold text-white hover:bg-rose-400 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                {importing ? '导入中...' : '确认导入'}
+                {clearing ? '清空中...' : '确认清空仓库'}
               </button>
             </div>
           </div>

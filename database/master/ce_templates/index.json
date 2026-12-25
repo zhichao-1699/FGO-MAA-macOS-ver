@@ -1,0 +1,209 @@
+[
+  {
+    "id": "lunchtime",
+    "name": "迦勒底午餐时光",
+    "atlas_id": 9401970,
+    "category": "bond",
+    "file": "迦勒底午餐时光.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "teatime",
+    "name": "迦勒底午茶时光",
+    "atlas_id": 9403520,
+    "category": "bond",
+    "file": "迦勒底午茶时光.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "holmes",
+    "name": "名侦探芙尔摩斯",
+    "atlas_id": 9403990,
+    "category": "bond",
+    "file": "名侦探芙尔摩斯.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "dinnertime",
+    "name": "迦勒底晚餐时光",
+    "atlas_id": 9404180,
+    "category": "bond",
+    "file": "迦勒底晚餐时光.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "gran_cavallo",
+    "name": "格兰·卡瓦洛",
+    "atlas_id": 9404360,
+    "category": "bond",
+    "file": "格兰·卡瓦洛.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "snowless_night",
+    "name": "无雪之夜过后",
+    "atlas_id": 9405170,
+    "category": "bond",
+    "file": "无雪之夜过后.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "portrait",
+    "name": "英灵肖像",
+    "atlas_id": 9400970,
+    "category": "bond",
+    "file": "英灵肖像.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "nff_love",
+    "name": "来自ＮＦＦ的爱",
+    "atlas_id": 9407480,
+    "category": "bond",
+    "file": "来自ＮＦＦ的爱.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "chaldea_morning",
+    "name": "迦勒底之晨",
+    "atlas_id": 9407740,
+    "category": "bond",
+    "file": "迦勒底之晨.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "inspection_report",
+    "name": "检查报告",
+    "atlas_id": 9407850,
+    "category": "bond",
+    "file": "检查报告.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "manuscript_wings",
+    "name": "手稿之翼",
+    "atlas_id": 9408060,
+    "category": "bond",
+    "file": "手稿之翼.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "secret_mission",
+    "name": "秘密任务",
+    "atlas_id": 9408220,
+    "category": "bond",
+    "file": "秘密任务.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "sincere_stitch",
+    "name": "至诚的一针",
+    "atlas_id": 9408390,
+    "category": "bond",
+    "file": "至诚的一针.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "happy_bride",
+    "name": "献给幸福的新娘",
+    "atlas_id": 9408590,
+    "category": "bond",
+    "file": "献给幸福的新娘.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "alien_god",
+    "name": "异星之神",
+    "atlas_id": 9408800,
+    "category": "bond",
+    "file": "异星之神.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "people_of_chaldea",
+    "name": "迦勒底之人",
+    "atlas_id": 9408990,
+    "category": "bond",
+    "file": "迦勒底之人.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "heroic_apex",
+    "name": "英灵极点",
+    "atlas_id": 9311310,
+    "category": "bond",
+    "file": "英灵极点.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "black_grail",
+    "name": "黑之圣杯",
+    "atlas_id": 9400340,
+    "category": "combat",
+    "file": "黑之圣杯.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "kaleidoscope",
+    "name": "万华镜",
+    "atlas_id": 9400330,
+    "category": "combat",
+    "file": "万华镜.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "imaginary_element",
+    "name": "虚数魔术",
+    "atlas_id": 9300120,
+    "category": "combat",
+    "file": "虚数魔术.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "kscope_new",
+    "name": "魔道元帅",
+    "atlas_id": 9406110,
+    "category": "combat",
+    "file": "魔道元帅.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "mona_lisa",
+    "name": "蒙娜·丽莎",
+    "atlas_id": 9401110,
+    "category": "qp",
+    "file": "蒙娜·丽莎.png",
+    "width": 103,
+    "height": 37
+  },
+  {
+    "id": "bella_lisa",
+    "name": "贝拉·丽莎",
+    "atlas_id": 9403800,
+    "category": "qp",
+    "file": "贝拉·丽莎.png",
+    "width": 103,
+    "height": 37
+  }
+]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -117,9 +118,40 @@ class RefillSession:
     action_delay_sec: float = 0.45
     confirm_settle_sec: float = 1.2
     sleeper: Callable[[float], None] = time.sleep
+    stop_event: threading.Event | None = None
 
     def __post_init__(self) -> None:
         self.state_machine = RefillStateMachine(self.policy)
+
+    def is_stopping(self, context: Context | None = None) -> bool:
+        if self.stop_event is not None and self.stop_event.is_set():
+            return True
+        if context is not None:
+            tasker = getattr(context, "tasker", None)
+            if tasker is not None and getattr(tasker, "stopping", False) is True:
+                return True
+        return False
+
+    def sleep(self, seconds: float, context: Context | None = None) -> bool:
+        if seconds <= 0:
+            return self.is_stopping(context)
+        if self.sleeper is not time.sleep:
+            self.sleeper(seconds)
+            return self.is_stopping(context)
+        if self.stop_event is not None:
+            if self.stop_event.is_set():
+                return True
+            if self.stop_event.wait(seconds):
+                return True
+            return self.is_stopping(context)
+        deadline = time.monotonic() + seconds
+        while True:
+            if self.is_stopping(context):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
 
     @classmethod
     def from_refill_dir(
@@ -128,21 +160,29 @@ class RefillSession:
         refill_dir: Path | None,
         *,
         action_delay_sec: float = 0.45,
+        stop_event: threading.Event | None = None,
     ) -> RefillSession:
         return cls(
             policy=policy,
             templates=load_refill_templates(refill_dir),
             action_delay_sec=action_delay_sec,
+            stop_event=stop_event,
         )
 
 
 class FgoM45RefillAction(CustomAction):
     """Handles AP refill dialog: consumes allowed apples or stops cleanly when disallowed/empty."""
 
-    def __init__(self, session: RefillSession, on_stop_reason=None) -> None:
+    def __init__(
+        self,
+        session: RefillSession,
+        on_stop_reason=None,
+        refill_allowed_checker: Callable[[], bool] | None = None,
+    ) -> None:
         super().__init__()
         self._session = session
         self._on_stop_reason = on_stop_reason
+        self._refill_allowed_checker = refill_allowed_checker
 
     def _stop(self, context: Context, node_name: str, reason: str) -> CustomAction.RunResult:
         if self._on_stop_reason is not None:
@@ -151,12 +191,22 @@ class FgoM45RefillAction(CustomAction):
         return CustomAction.RunResult(success=True)
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        if self._refill_allowed_checker is not None and not self._refill_allowed_checker():
+            return self._stop(
+                context,
+                argv.node_name,
+                "AP refill skipped (draining remaining AP after target runs)",
+            )
         self._session.state_machine.reset_dialog()
         ctrl = context.tasker.controller
         max_steps = self._session.policy.max_scrolls + 3
 
         for step in range(max_steps):
+            if self._session.is_stopping(context):
+                return CustomAction.RunResult(success=False)
             if not ctrl.post_screencap().wait().succeeded or ctrl.cached_image is None:
+                return CustomAction.RunResult(success=False)
+            if self._session.is_stopping(context):
                 return CustomAction.RunResult(success=False)
             scrolled_bottom = step >= self._session.policy.max_scrolls
             obs = scan_visible_apples(
@@ -175,21 +225,27 @@ class FgoM45RefillAction(CustomAction):
             )
 
             if decision.kind is RefillActionKind.SELECT_APPLE and decision.apple is not None:
+                if self._session.is_stopping(context):
+                    return CustomAction.RunResult(success=False)
                 ax, ay = decision.apple.click_point
                 if not ctrl.post_click(ax, ay).wait().succeeded:
                     return CustomAction.RunResult(success=False)
                 if self._session.action_delay_sec > 0:
-                    self._session.sleeper(self._session.action_delay_sec)
+                    if self._session.sleep(self._session.action_delay_sec, context):
+                        return CustomAction.RunResult(success=False)
                 cx, cy = RefillCoords720p.CONFIRM_OK_BUTTON
                 if not ctrl.post_click(cx, cy).wait().succeeded:
                     return CustomAction.RunResult(success=False)
                 if self._session.confirm_settle_sec > 0:
-                    self._session.sleeper(self._session.confirm_settle_sec)
+                    if self._session.sleep(self._session.confirm_settle_sec, context):
+                        return CustomAction.RunResult(success=False)
                 self._session.state_machine.record_refill_used()
                 context.override_next(argv.node_name, ["OuterLoop_Start"])
                 return CustomAction.RunResult(success=True)
 
             if decision.kind is RefillActionKind.SCROLL_DOWN:
+                if self._session.is_stopping(context):
+                    return CustomAction.RunResult(success=False)
                 sx, sy = RefillCoords720p.SCROLL_SWIPE_START
                 ex, ey = RefillCoords720p.SCROLL_SWIPE_END
                 if not ctrl.post_swipe(
@@ -197,7 +253,8 @@ class FgoM45RefillAction(CustomAction):
                 ).wait().succeeded:
                     return CustomAction.RunResult(success=False)
                 if self._session.action_delay_sec > 0:
-                    self._session.sleeper(self._session.action_delay_sec)
+                    if self._session.sleep(self._session.action_delay_sec, context):
+                        return CustomAction.RunResult(success=False)
                 continue
 
             return self._stop(

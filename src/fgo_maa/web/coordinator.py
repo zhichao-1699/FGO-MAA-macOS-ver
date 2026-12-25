@@ -36,6 +36,7 @@ from fgo_maa.importers.yaml_loader import load_plan_yaml
 from fgo_maa.web.roster_store import RosterStore
 from fgo_maa.web.schemas import (
     PresetConfig,
+    RunSettings,
     RunStateSnapshot,
     TeamSlotConfig,
     WebEventMessage,
@@ -139,6 +140,9 @@ def build_runner_config(
     project_root: Path,
     telemetry_db: Path,
     log_dir: Path,
+    support_templates_dir: Path | None = None,
+    master_ce_templates_dir: Path | None = None,
+    run_settings: RunSettings | None = None,
     catalog: GameDataCatalog | None = None,
     extra_hooks: tuple[LifecycleHook, ...] = (),
 ) -> RunnerConfig:
@@ -147,6 +151,15 @@ def build_runner_config(
         _, plan = resolve_plan_from_source(
             preset.plan_source_type, preset.plan_source, catalog=catalog
         )
+    rs = run_settings if run_settings is not None else preset
+    extra_ce_dirs = tuple(
+        d
+        for d in (
+            master_ce_templates_dir or (project_root / "database" / "master" / "ce_templates"),
+            project_root / "assets" / "support_templates" / "ces",
+        )
+        if d is not None
+    )
     return RunnerConfig(
         resource_dirs=(
             project_root / "assets/resource/base",
@@ -154,36 +167,40 @@ def build_runner_config(
         ),
         log_dir=log_dir,
         plan=plan,
-        max_runs=preset.max_runs,
+        max_runs=max(1, rs.max_runs),
+        drain_remaining_ap=rs.drain_remaining_ap,
         support_policy=preset.support,
-        refill_policy=preset.refill,
-        teapot_mode=preset.teapot_mode,
-        max_teapots=preset.max_teapots,
-        storm_pod_mode=preset.storm_pod_mode,
-        max_storm_pods=preset.max_storm_pods,
+        support_templates_dir=support_templates_dir,
+        extra_ce_template_dirs=extra_ce_dirs,
+        refill_policy=rs.refill,
+        teapot_mode=rs.teapot_mode,
+        max_teapots=rs.max_teapots,
+        storm_pod_mode=rs.storm_pod_mode,
+        max_storm_pods=rs.max_storm_pods,
         bond_guard=BondGuardConfig(
-            stop_on_bond_9=preset.stop_on_bond_9,
-            bond_9_min_next_exp=preset.bond_9_min_next_exp,
-            ignore_slots=preset.ignore_bond_slots,
+            stop_on_bond_9=rs.stop_on_bond_9,
+            bond_9_min_next_exp=rs.bond_9_min_next_exp,
+            ignore_slots=rs.ignore_bond_slots,
         )
-        if preset.stop_on_max_bond or preset.stop_on_bond_9
+        if rs.stop_on_max_bond or rs.stop_on_bond_9
         else None,
         watchdog=StuckWatchdogConfig(
-            stuck_timeout_sec=preset.stuck_timeout_sec,
+            stuck_timeout_sec=rs.stuck_timeout_sec,
             stuck_dir=log_dir / "stuck",
         )
-        if preset.stuck_timeout_sec > 0
+        if rs.stuck_timeout_sec > 0
         else None,
         anomaly_guard=AnomalyGuardConfig(screenshot_dir=log_dir / "anomalies")
-        if preset.anomaly_guard_enabled
+        if rs.anomaly_guard_enabled
         else None,
-        skill_confirmation=preset.skill_confirmation,
-        auto_disable_skill_confirm=preset.auto_disable_skill_confirm,
-        close_repeat_on_stop=preset.close_repeat_on_stop,
-        auto_enter_last_quest=preset.auto_enter_last_quest,
-        jitter_px=preset.jitter_px,
-        jitter_sec=preset.jitter_sec,
-        no_speedup_tap=preset.no_speedup_tap,
+        skill_confirmation=rs.skill_confirmation,
+        auto_disable_skill_confirm=rs.auto_disable_skill_confirm,
+        close_repeat_on_stop=rs.close_repeat_on_stop,
+        auto_enter_last_quest=rs.auto_enter_last_quest,
+        card_click_delay_sec=rs.card_click_delay_sec,
+        jitter_px=rs.jitter_px,
+        jitter_sec=rs.jitter_sec,
+        no_speedup_tap=rs.no_speedup_tap,
         enable_telemetry=True,
         telemetry_db=telemetry_db,
         extra_hooks=extra_hooks,
@@ -213,6 +230,8 @@ class RunCoordinator:
         project_root: Path,
         telemetry_db: Path,
         log_dir: Path,
+        support_templates_dir: Path | None = None,
+        master_ce_templates_dir: Path | None = None,
         catalog: GameDataCatalog | None = None,
         roster_store: RosterStore | None = None,
         runner_factory: Callable[[RunnerConfig], Any] | None = None,
@@ -221,6 +240,8 @@ class RunCoordinator:
         self._project_root = project_root
         self._telemetry_db = telemetry_db
         self._log_dir = log_dir
+        self._support_templates_dir = support_templates_dir
+        self._master_ce_templates_dir = master_ce_templates_dir
         self._catalog = catalog
         self._roster_store = roster_store
         self._factory = runner_factory or _live_runner
@@ -234,6 +255,10 @@ class RunCoordinator:
         self._active_team_slots: tuple[TeamSlotConfig, ...] = ()
         self._soft_stop = False
         self._closed = False
+
+    def update_catalog(self, catalog: GameDataCatalog | None) -> None:
+        with self._lock:
+            self._catalog = catalog
 
     def _emit(self, kind: str, message: str = "", *, level: str = "info", **data: Any) -> None:
         # All publishers hold _lock, preserving sequence order across worker and API threads.
@@ -263,7 +288,14 @@ class RunCoordinator:
         self._emit("state", **self._state.model_dump(mode="json"))
 
     def _post_stop(self) -> None:
-        tasker = getattr(self._runner, "tasker", None)
+        runner = self._runner
+        if runner is None:
+            return
+        req_stop = getattr(runner, "request_stop", None)
+        if callable(req_stop):
+            req_stop()
+            return
+        tasker = getattr(runner, "tasker", None)
         if tasker is not None:
             tasker.post_stop()
 
@@ -321,7 +353,13 @@ class RunCoordinator:
             if self._soft_stop and event.event_type == HookEventType.RUN_COMPLETED:
                 self._post_stop()
 
-    def start(self, preset: PresetConfig, *, entry: str = "OuterLoop_Start") -> RunStateSnapshot:
+    def start(
+        self,
+        preset: PresetConfig,
+        *,
+        run_settings: RunSettings | None = None,
+        entry: str = "OuterLoop_Start",
+    ) -> RunStateSnapshot:
         with self._lock:
             if self._state.state in ("running", "stopping_soft", "stopping_hard"):
                 raise RunAlreadyActiveError("A run is already active")
@@ -332,8 +370,14 @@ class RunCoordinator:
                 project_root=self._project_root,
                 telemetry_db=self._telemetry_db,
                 log_dir=self._log_dir,
+                support_templates_dir=self._support_templates_dir,
+                master_ce_templates_dir=self._master_ce_templates_dir,
+                run_settings=run_settings,
                 catalog=self._catalog,
                 extra_hooks=(_EventHook(self),),
+            )
+            effective_max_runs = (
+                run_settings.max_runs if run_settings is not None else preset.max_runs
             )
             self._soft_stop = False
             self._active_team_slots = tuple(preset.team_slots)
@@ -342,7 +386,7 @@ class RunCoordinator:
                 run_id=uuid4().hex,
                 preset_name=preset.name,
                 plan_name=cfg.plan.name if cfg.plan else "",
-                max_runs=preset.max_runs,
+                max_runs=effective_max_runs,
                 started_at=datetime.now(UTC).isoformat(),
             )
             self._state_event()

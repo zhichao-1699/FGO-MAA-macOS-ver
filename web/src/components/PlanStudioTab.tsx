@@ -1,6 +1,9 @@
 import { ArrowRight, CheckCircle2, FileCode2, Link2, Sparkles, Swords, Users, Wand2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
+import { loadPersisted, savePersisted } from '../utils/persist';
+
+const PLAN_STUDIO_KEY = 'fgo_maa_ui_v1_plan_studio';
 import type {
   BattleAction,
   BattlePlan,
@@ -89,12 +92,26 @@ function mergeImportedTeam(
 }
 
 export function PlanStudioTab({ preset, onChange, onApplyAndGoHome, onNotify }: Props) {
-  const [sourceType, setSourceType] = useState<'auto' | 'chaldea_url' | 'fga_cmd' | 'yaml' | 'json'>(
-    'auto'
+  const savedStudio = useMemo(
+    () =>
+      loadPersisted<{
+        sourceType?: 'auto' | 'chaldea_url' | 'fga_cmd' | 'yaml' | 'json';
+        rawInput?: string;
+      }>(PLAN_STUDIO_KEY, {}),
+    []
   );
-  const [rawInput, setRawInput] = useState(preset.plan_source || SAMPLE_FGA);
+  const [sourceType, setSourceType] = useState<'auto' | 'chaldea_url' | 'fga_cmd' | 'yaml' | 'json'>(
+    savedStudio.sourceType ?? 'auto'
+  );
+  const [rawInput, setRawInput] = useState(
+    savedStudio.rawInput !== undefined ? savedStudio.rawInput : preset.plan_source || SAMPLE_FGA
+  );
   const [importing, setImporting] = useState(false);
   const [lastImport, setLastImport] = useState<PlanImportResponse | null>(null);
+
+  useEffect(() => {
+    savePersisted(PLAN_STUDIO_KEY, { sourceType, rawInput });
+  }, [sourceType, rawInput]);
 
   const runImport = async (jumpHome: boolean) => {
     if (!rawInput.trim()) return;

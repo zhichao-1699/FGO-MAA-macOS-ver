@@ -90,10 +90,13 @@ class RunnerConfig:
     save_on_error: bool = True
     debug_mode: bool = False
     max_runs: int = 1
+    drain_remaining_ap: bool = False
+    max_drain_extra_runs: int = 20
     allow_refill: bool = False
     plan: BattlePlan | None = None
     support_policy: SupportPolicy | None = None
     support_templates_dir: Path | None = None
+    extra_ce_template_dirs: tuple[Path, ...] = ()
     refill_policy: RefillPolicy | None = None
     bond_guard: BondGuardConfig | None = None
     drop_stop: DropStopConfig | None = None
@@ -105,6 +108,7 @@ class RunnerConfig:
     skill_confirmation: bool = False
     auto_disable_skill_confirm: bool = False
     battle_action_delay_sec: float = 0.35
+    card_click_delay_sec: float | None = None
     jitter_px: int = 0
     jitter_sec: float = 0.0
     no_speedup_tap: bool = False
@@ -227,20 +231,48 @@ def crop_template_image(
     return width, height
 
 
+def _runner_is_stopping(context: Context | None, stop_event: threading.Event | None) -> bool:
+    if stop_event is not None and stop_event.is_set():
+        return True
+    if context is not None:
+        tasker = getattr(context, "tasker", None)
+        if tasker is not None and getattr(tasker, "stopping", False) is True:
+            return True
+    return False
+
+
+def _runner_sleep(
+    delay_sec: float,
+    *,
+    context: Context | None = None,
+    stop_event: threading.Event | None = None,
+) -> bool:
+    if delay_sec <= 0:
+        return _runner_is_stopping(context, stop_event)
+    if stop_event is not None:
+        return bool(stop_event.wait(delay_sec)) or _runner_is_stopping(context, stop_event)
+    time.sleep(delay_sec)
+    return _runner_is_stopping(context, None)
+
+
 class _M1TempPickCardsAction(CustomAction):
     """Temporary M1 battle action: clicks 3 normal command cards to advance easy quests."""
 
-    def __init__(self, stats: RunStats) -> None:
+    def __init__(self, stats: RunStats, stop_event: threading.Event | None = None) -> None:
         super().__init__()
         self._stats = stats
+        self._stop_event = stop_event
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         ctrl = context.tasker.controller
         for x, y in CARD_SLOTS_720P[:3]:
+            if _runner_is_stopping(context, self._stop_event):
+                return CustomAction.RunResult(success=False)
             job = ctrl.post_click(x, y).wait()
             if not job.succeeded:
                 return CustomAction.RunResult(success=False)
-            time.sleep(0.28)
+            if _runner_sleep(0.28, context=context, stop_event=self._stop_event):
+                return CustomAction.RunResult(success=False)
         self._stats.turns_played += 1
         return CustomAction.RunResult(success=True)
 
@@ -254,28 +286,38 @@ class _M4PartyStartAction(CustomAction):
         hook_bus: HookBus,
         session_id_getter,
         run_index_getter,
+        stop_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self._teapot = teapot_hook
         self._hook_bus = hook_bus
         self._session_id_getter = session_id_getter
         self._run_index_getter = run_index_getter
+        self._stop_event = stop_event
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        if _runner_is_stopping(context, self._stop_event):
+            return CustomAction.RunResult(success=False)
         ctrl = context.tasker.controller
 
         def _screencap():
+            if _runner_is_stopping(context, self._stop_event):
+                return None
             if ctrl.post_screencap().wait().succeeded:
                 return ctrl.cached_image
             return None
 
         def _click(x: int, y: int) -> bool:
+            if _runner_is_stopping(context, self._stop_event):
+                return False
             ok = bool(ctrl.post_click(x, y).wait().succeeded)
-            if ok:
-                time.sleep(0.35)
+            if ok and _runner_sleep(0.35, context=context, stop_event=self._stop_event):
+                return False
             return ok
 
         armed = self._teapot.ensure_party_toggles(screencap_fn=_screencap, click_fn=_click)
+        if _runner_is_stopping(context, self._stop_event):
+            return CustomAction.RunResult(success=False)
 
         self._hook_bus.emit(
             HookEvent(
@@ -365,19 +407,27 @@ class _M1RepeatQuotaAction(CustomAction):
         teapot_hook: TeapotHook | None = None,
         close_repeat_on_stop: bool = False,
         require_battle_turn_to_count: bool = False,
+        drain_remaining_ap: bool = False,
+        max_drain_extra_runs: int = 20,
+        stop_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self._stats = stats
-        self._max_runs = max_runs
+        self._max_runs = max(1, max_runs)
+        self._drain_remaining_ap = drain_remaining_ap
+        self._max_drain_extra_runs = max(0, max_drain_extra_runs)
         self._on_new_run = on_new_run
         self._on_run_completed = on_run_completed
         self._stop_guard_checker = stop_guard_checker
         self._teapot_hook = teapot_hook
         self._close_repeat_on_stop = close_repeat_on_stop
         self._require_battle_turn_to_count = require_battle_turn_to_count
+        self._stop_event = stop_event
         self._last_recorded_turns = 0
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        if _runner_is_stopping(context, self._stop_event):
+            return CustomAction.RunResult(success=False)
         ctrl = context.tasker.controller
         guard_reason = self._stop_guard_checker() if self._stop_guard_checker else ""
         has_new_battle = self._stats.turns_played > self._last_recorded_turns
@@ -385,22 +435,34 @@ class _M1RepeatQuotaAction(CustomAction):
         if has_new_battle or not self._require_battle_turn_to_count:
             self._stats.completed_runs += 1
             self._last_recorded_turns = self._stats.turns_played
-            quota_reached = self._max_runs > 0 and self._stats.completed_runs >= self._max_runs
+            if self._drain_remaining_ap:
+                hard_cap = self._max_runs + self._max_drain_extra_runs
+                quota_reached = self._stats.completed_runs >= hard_cap
+            else:
+                quota_reached = self._stats.completed_runs >= self._max_runs
             will_continue = not guard_reason and not quota_reached
             if self._on_run_completed is not None:
                 self._on_run_completed(self._stats.completed_runs, will_continue)
+            if _runner_is_stopping(context, self._stop_event):
+                will_continue = False
         else:
             # Started directly on Repeat Quest dialog (BUG-04): do not over-count run 0.
             will_continue = not guard_reason
 
         if not will_continue:
             self._stats.stop_reason = (
-                guard_reason
-                or f"Reached max_runs ({self._stats.completed_runs}/{self._max_runs})"
+                self._stats.stop_reason
+                or guard_reason
+                or (
+                    f"Reached drain safety cap ({self._stats.completed_runs}/"
+                    f"{self._max_runs}+{self._max_drain_extra_runs})"
+                    if self._drain_remaining_ap
+                    else f"Reached max_runs ({self._stats.completed_runs}/{self._max_runs})"
+                )
             )
-            if self._close_repeat_on_stop:
+            if self._close_repeat_on_stop and not _runner_is_stopping(context, self._stop_event):
                 ctrl.post_click(*REPEAT_CLOSE_BUTTON_720P).wait()
-                time.sleep(0.45)
+                _runner_sleep(0.45, context=context, stop_event=self._stop_event)
             context.override_next(argv.node_name, ["OuterLoop_Stop"])
             return CustomAction.RunResult(success=True)
 
@@ -408,14 +470,19 @@ class _M1RepeatQuotaAction(CustomAction):
             if ctrl.post_screencap().wait().succeeded and ctrl.cached_image is not None:
 
                 def _click_toggle(x: int, y: int) -> bool:
+                    if _runner_is_stopping(context, self._stop_event):
+                        return False
                     ok = bool(ctrl.post_click(x, y).wait().succeeded)
-                    if ok:
-                        time.sleep(0.35)
+                    if ok and _runner_sleep(0.35, context=context, stop_event=self._stop_event):
+                        return False
                     return ok
 
                 self._teapot_hook.ensure_repeat_toggles(
                     ctrl.cached_image, click_fn=_click_toggle
                 )
+
+        if _runner_is_stopping(context, self._stop_event):
+            return CustomAction.RunResult(success=False)
 
         if self._on_new_run is not None:
             self._on_new_run()
@@ -438,28 +505,48 @@ class _M46FirstClearDoneAction(CustomAction):
         on_run_completed=None,
         stop_guard_checker=None,
         auto_enter_last_quest: bool = True,
+        drain_remaining_ap: bool = False,
+        max_drain_extra_runs: int = 20,
+        stop_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self._stats = stats
-        self._max_runs = max_runs
+        self._max_runs = max(1, max_runs)
+        self._drain_remaining_ap = drain_remaining_ap
+        self._max_drain_extra_runs = max(0, max_drain_extra_runs)
         self._on_new_run = on_new_run
         self._on_run_completed = on_run_completed
         self._stop_guard_checker = stop_guard_checker
         self._auto_enter_last_quest = auto_enter_last_quest
+        self._stop_event = stop_event
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        if _runner_is_stopping(context, self._stop_event):
+            return CustomAction.RunResult(success=False)
         self._stats.completed_runs += 1
         guard_reason = self._stop_guard_checker() if self._stop_guard_checker else ""
-        quota_reached = self._max_runs > 0 and self._stats.completed_runs >= self._max_runs
+        if self._drain_remaining_ap:
+            hard_cap = self._max_runs + self._max_drain_extra_runs
+            quota_reached = self._stats.completed_runs >= hard_cap
+        else:
+            quota_reached = self._stats.completed_runs >= self._max_runs
         will_continue = (
             not guard_reason and not quota_reached and self._auto_enter_last_quest
         )
         if self._on_run_completed is not None:
             self._on_run_completed(self._stats.completed_runs, will_continue)
+        if _runner_is_stopping(context, self._stop_event):
+            will_continue = False
         if not will_continue:
             self._stats.stop_reason = (
-                guard_reason
-                or f"Reached max_runs ({self._stats.completed_runs}/{self._max_runs})"
+                self._stats.stop_reason
+                or guard_reason
+                or (
+                    f"Reached drain safety cap ({self._stats.completed_runs}/"
+                    f"{self._max_runs}+{self._max_drain_extra_runs})"
+                    if self._drain_remaining_ap
+                    else f"Reached max_runs ({self._stats.completed_runs}/{self._max_runs})"
+                )
             )
             context.override_next(argv.node_name, ["OuterLoop_Stop"])
             return CustomAction.RunResult(success=True)
@@ -487,6 +574,9 @@ def _needs_smart_support(policy: SupportPolicy | None) -> bool:
         or policy.support_class is not SupportClass.NONE
         or bool(policy.servant_names)
         or bool(policy.np_names)
+        or bool(policy.craft_essences)
+        or bool(policy.grand_normal_ces)
+        or bool(policy.grand_reward_ces)
         or bool(policy.ascension_portraits)
         or policy.min_class_score > 0
         or policy.min_grand_score > 0
@@ -521,6 +611,7 @@ class FgoRunner:
         self._active_session_id = ""
         self._current_run_index = 1
         self._run_turns_before = 0
+        self.stop_event = threading.Event()
 
         config.log_dir.mkdir(parents=True, exist_ok=True)
         Tasker.set_log_dir(config.log_dir)
@@ -693,6 +784,16 @@ class FgoRunner:
     def _set_stop_reason(self, reason: str) -> None:
         self.stats.stop_reason = reason
 
+    def request_stop(self, reason: str = "") -> None:
+        """Immediately interrupt in-flight Python actions and stop MaaFramework Tasker."""
+        if reason and not self.stats.stop_reason:
+            self.stats.stop_reason = reason
+        self.stop_event.set()
+        try:
+            self.tasker.post_stop()
+        except Exception:
+            logger.warning("Failed to post_stop on tasker")
+
     def close(self) -> None:
         if self.telemetry_store is not None:
             self.telemetry_store.close()
@@ -701,13 +802,14 @@ class FgoRunner:
     def _register_builtin_customs(self) -> None:
         self.resource.register_custom_action(
             "FgoM1TempPickCards",
-            _M1TempPickCardsAction(self.stats),
+            _M1TempPickCardsAction(self.stats, stop_event=self.stop_event),
         )
         if self.config.plan is not None:
             self.battle_session = BattleSession.from_battle_dir(
                 self.config.plan,
                 battle_image_dir=_find_image_subdir(self.config.resource_dirs, "battle"),
                 action_delay_sec=self.config.battle_action_delay_sec,
+                card_click_delay_sec=self.config.card_click_delay_sec,
                 skill_confirmation=self.config.skill_confirmation,
                 auto_disable_skill_confirm=self.config.auto_disable_skill_confirm,
                 jitter_px=self.config.jitter_px,
@@ -715,6 +817,7 @@ class FgoRunner:
                 no_speedup_tap=self.config.no_speedup_tap,
                 watchdog=self.watchdog,
                 on_watchdog_stuck=self._handle_watchdog_stuck,
+                stop_event=self.stop_event,
             )
             self.resource.register_custom_action(
                 "FgoM2BattleTurn",
@@ -737,6 +840,8 @@ class FgoRunner:
                 effective_support,
                 support_image_dir=_find_image_subdir(self.config.resource_dirs, "support"),
                 user_templates_dir=self.config.support_templates_dir,
+                extra_ce_dirs=self.config.extra_ce_template_dirs,
+                stop_event=self.stop_event,
             )
             self.resource.register_custom_action(
                 "FgoM3SupportSelect",
@@ -754,6 +859,7 @@ class FgoRunner:
                     self.hook_bus,
                     session_id_getter=lambda: self._active_session_id,
                     run_index_getter=lambda: self._current_run_index,
+                    stop_event=self.stop_event,
                 ),
             )
 
@@ -761,12 +867,20 @@ class FgoRunner:
             self.refill_session = RefillSession.from_refill_dir(
                 self.config.refill_policy,
                 _find_image_subdir(self.config.resource_dirs, "refill"),
+                stop_event=self.stop_event,
             )
+            effective_max_runs = max(1, self.config.max_runs)
             self.resource.register_custom_action(
                 "FgoM45Refill",
                 FgoM45RefillAction(
                     self.refill_session,
                     on_stop_reason=self._set_stop_reason,
+                    refill_allowed_checker=(
+                        lambda: not (
+                            self.config.drain_remaining_ap
+                            and self.stats.completed_runs >= effective_max_runs
+                        )
+                    ),
                 ),
             )
 
@@ -802,6 +916,9 @@ class FgoRunner:
                 teapot_hook=self.teapot_hook,
                 close_repeat_on_stop=self.config.close_repeat_on_stop,
                 require_battle_turn_to_count=True,
+                drain_remaining_ap=self.config.drain_remaining_ap,
+                max_drain_extra_runs=self.config.max_drain_extra_runs,
+                stop_event=self.stop_event,
             ),
         )
         self.resource.register_custom_action(
@@ -817,6 +934,9 @@ class FgoRunner:
                 on_run_completed=self._handle_run_completed,
                 stop_guard_checker=self._check_stop_guards,
                 auto_enter_last_quest=self.config.auto_enter_last_quest,
+                drain_remaining_ap=self.config.drain_remaining_ap,
+                max_drain_extra_runs=self.config.max_drain_extra_runs,
+                stop_event=self.stop_event,
             ),
         )
 
@@ -923,6 +1043,8 @@ class FgoRunner:
             def _outer_watchdog_loop() -> None:
                 poll_sec = max(0.2, self.config.watchdog_poll_interval_sec)
                 while not stop_watchdog.wait(poll_sec):
+                    if self.stop_event.is_set():
+                        return
                     now = time.monotonic()
                     connected = getattr(self._controller, "connected", True)
                     if connected is False and self.anomaly_guard is not None:
@@ -931,11 +1053,7 @@ class FgoRunner:
                         )
                         if det.triggered:
                             self._handle_anomaly_detected(det)
-                            self._set_stop_reason(det.reason)
-                            try:
-                                self.tasker.post_stop()
-                            except Exception:
-                                logger.warning("Failed to post_stop after disconnect anomaly")
+                            self.request_stop(det.reason)
                             return
                         continue
 
@@ -947,11 +1065,7 @@ class FgoRunner:
                             det = self.anomaly_guard.record_controller_failure(str(exc))
                             if det.triggered:
                                 self._handle_anomaly_detected(det)
-                                self._set_stop_reason(det.reason)
-                                try:
-                                    self.tasker.post_stop()
-                                except Exception:
-                                    logger.warning("Failed to post_stop after screencap anomaly")
+                                self.request_stop(det.reason)
                                 return
                         continue
 
@@ -960,11 +1074,7 @@ class FgoRunner:
                             det = self.anomaly_guard.record_controller_failure("empty frame")
                             if det.triggered:
                                 self._handle_anomaly_detected(det)
-                                self._set_stop_reason(det.reason)
-                                try:
-                                    self.tasker.post_stop()
-                                except Exception:
-                                    logger.warning("Failed to post_stop after empty frame anomaly")
+                                self.request_stop(det.reason)
                                 return
                         continue
 
@@ -974,13 +1084,9 @@ class FgoRunner:
                         stagnant_sec = check.stagnant_seconds
                         if check.is_stuck:
                             self._handle_watchdog_stuck(check)
-                            self._set_stop_reason(
+                            self.request_stop(
                                 f"Stuck watchdog triggered ({check.stagnant_seconds:.1f}s stagnant)"
                             )
-                            try:
-                                self.tasker.post_stop()
-                            except Exception:
-                                logger.warning("Failed to post_stop after watchdog trigger")
                             return
 
                     if self.anomaly_guard is not None:
@@ -991,11 +1097,7 @@ class FgoRunner:
                         )
                         if det.triggered:
                             self._handle_anomaly_detected(det)
-                            self._set_stop_reason(det.reason)
-                            try:
-                                self.tasker.post_stop()
-                            except Exception:
-                                logger.warning("Failed to post_stop after anomaly trigger")
+                            self.request_stop(det.reason)
                             return
 
             watchdog_thread = threading.Thread(
@@ -1007,6 +1109,8 @@ class FgoRunner:
 
         ok = False
         try:
+            if self.stop_event.is_set():
+                return False
             job = self.tasker.post_task(entry, merged_override or None).wait()
             ok = bool(job.succeeded)
             return ok

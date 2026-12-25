@@ -6,9 +6,24 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from fgo_maa.domain.plan import BattlePlan
-from fgo_maa.domain.refill_policy import RefillPolicy
+from fgo_maa.domain.refill_policy import AppleKind, RefillPolicy
 from fgo_maa.domain.support_policy import SupportPolicy
 from fgo_maa.hooks.teapot import ToggleMode
+
+
+def _default_web_refill_policy() -> RefillPolicy:
+    return RefillPolicy(
+        enabled=True,
+        preferred_apples=(
+            AppleKind.GOLD,
+            AppleKind.SILVER,
+            AppleKind.COBALT,
+            AppleKind.BRONZE,
+        ),
+        allow_fallback=True,
+        max_apples=0,
+        allow_saint_quartz=False,
+    )
 
 
 class TeamSlotConfig(BaseModel):
@@ -24,10 +39,60 @@ class TeamSlotConfig(BaseModel):
     is_support: bool = False
     is_grand: bool = False
     ce_name: str = ""
+    ce_candidates: list[str] = Field(default_factory=list)
     bond_ce_name: str = ""
     grand_bond_ce_effect: Literal["ignore", "np_50", "default"] = "ignore"
     reward_ce_name: str = ""
+    reward_ce_candidates: list[str] = Field(default_factory=list)
     ce_cost: int = Field(default=0, ge=0, le=20)
+
+
+# Pure formation/support/battle fields persisted inside presets.json.
+# Transient farming/session knobs (runs, apples, teapots, bond guards) are stored in RunSettings.
+PRESET_PERSIST_FIELDS: frozenset[str] = frozenset(
+    {
+        "id",
+        "name",
+        "description",
+        "battle_mode",
+        "grand_class",
+        "master_equip_name",
+        "team_slots",
+        "plan_source_type",
+        "plan_source",
+        "plan",
+        "support",
+        "updated_at",
+    }
+)
+
+
+class RunSettings(BaseModel):
+    """Independent farming/session controls decoupled from formation presets."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    refill: RefillPolicy = Field(default_factory=_default_web_refill_policy)
+    max_runs: int = Field(default=1, ge=1, le=999)
+    drain_remaining_ap: bool = False
+    teapot_mode: ToggleMode = ToggleMode.IGNORE
+    max_teapots: int = Field(default=0, ge=0)
+    storm_pod_mode: ToggleMode = ToggleMode.IGNORE
+    max_storm_pods: int = Field(default=0, ge=0)
+    stop_on_max_bond: bool = False
+    stop_on_bond_9: bool = False
+    bond_9_min_next_exp: int = Field(default=200_000, ge=0)
+    ignore_bond_slots: tuple[int, ...] = ()
+    skill_confirmation: bool = False
+    auto_disable_skill_confirm: bool = True
+    close_repeat_on_stop: bool = True
+    auto_enter_last_quest: bool = True
+    anomaly_guard_enabled: bool = True
+    stuck_timeout_sec: float = Field(default=60.0, ge=0.0)
+    card_click_delay_sec: float = Field(default=0.45, ge=0.1, le=2.0)
+    jitter_px: int = Field(default=0, ge=0, le=20)
+    jitter_sec: float = Field(default=0.0, ge=0.0, le=2.0)
+    no_speedup_tap: bool = False
 
 
 class PresetConfig(BaseModel):
@@ -44,8 +109,10 @@ class PresetConfig(BaseModel):
     plan_source: str = ""
     plan: BattlePlan | None = None
     support: SupportPolicy = Field(default_factory=SupportPolicy)
+    # Legacy/optional run-setting overrides accepted on input, never persisted into presets.json.
     refill: RefillPolicy = Field(default_factory=RefillPolicy)
-    max_runs: int = Field(default=1, ge=0, le=999)
+    max_runs: int = Field(default=1, ge=1, le=999)
+    drain_remaining_ap: bool = False
     teapot_mode: ToggleMode = ToggleMode.IGNORE
     max_teapots: int = Field(default=0, ge=0)
     storm_pod_mode: ToggleMode = ToggleMode.IGNORE
@@ -60,16 +127,22 @@ class PresetConfig(BaseModel):
     auto_enter_last_quest: bool = True
     anomaly_guard_enabled: bool = True
     stuck_timeout_sec: float = Field(default=60.0, ge=0.0)
+    card_click_delay_sec: float = Field(default=0.45, ge=0.1, le=2.0)
     jitter_px: int = Field(default=0, ge=0, le=20)
     jitter_sec: float = Field(default=0.0, ge=0.0, le=2.0)
     no_speedup_tap: bool = False
     updated_at: str = ""
+
+    def to_formation_dict(self) -> dict[str, Any]:
+        """Serialize only formation/support/battle fields (excluding transient run settings)."""
+        return self.model_dump(mode="json", include=PRESET_PERSIST_FIELDS)
 
 
 class RunStartRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     preset_id: str | None = None
     config: PresetConfig | None = None
+    run_settings: RunSettings | None = None
     entry: str = "OuterLoop_Start"
 
 
@@ -99,6 +172,7 @@ class MasterEquipCatalogItem(BaseModel):
     skill_names: list[str] = Field(default_factory=list)
     skill_icons: list[str] = Field(default_factory=list)
     skill_target_kinds: list[str] = Field(default_factory=list)
+    has_order_change: bool = False
 
 
 class CommandCodeCatalogItem(BaseModel):
@@ -111,6 +185,7 @@ class CommandCodeCatalogItem(BaseModel):
 class ChaldeaRosterImportRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
     data: Any
+    mode: Literal["merge", "overwrite"] = "merge"
 
 
 class BondCeCatalogItem(BaseModel):
@@ -145,14 +220,19 @@ class ServantFormInfo(BaseModel):
     display_names: list[str]
     np_names: list[str]
     distinct_kit: bool
+    distinguish_by: Literal["none", "name", "np"] = "none"
+    kit_summary: str = ""
 
 
 class ServantCatalogItem(BaseModel):
     sn: str
+    collection_no: int = 0
     name: str
     servant_class: str
     rarity: int
+    cost: int = 12
     np_color: str | None = None
+    np_names: list[str] = Field(default_factory=list)
     avatar_url: str = ""
     aliases: list[str] = Field(default_factory=list)
     skill_names: list[str] = Field(default_factory=list)
@@ -160,6 +240,13 @@ class ServantCatalogItem(BaseModel):
     skill_target_kinds: list[str] = Field(default_factory=list)
     forms: list[ServantFormInfo] = Field(default_factory=list)
     has_distinct_kits: bool = False
+    form_category: str = "normal"
+    owned: bool = False
+    bond_level: int = 0
+    bond_capped: bool = False
+    bond_points: int = 0
+    bond_limit: int = 10
+    bond_to_next: int | None = None
 
 
 class RunStateSnapshot(BaseModel):

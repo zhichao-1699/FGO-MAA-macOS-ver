@@ -29,11 +29,13 @@ tmp/
 .env.*
 local_config.yaml
 
-# Web frontend dependencies & local runtime user data
+# Web frontend dependencies & personal user data (Master DB in database/master/ stays tracked!)
 web/node_modules/
 web/*.tsbuildinfo
 src/fgo_maa/web/static/
 data/
+user_data/
+assets/support_templates/
 
 # macOS / Editor clutter
 .DS_Store

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -60,28 +61,34 @@ class SupportCoords720p:
 
 
 def load_named_templates(
-    root_dir: Path | None,
+    root_dir: Path | Sequence[Path | None] | None,
     names: tuple[str, ...],
 ) -> dict[str, TemplateWithMask]:
-    """Load requested PNG templates (`<name>.png` or direct path) from `root_dir`."""
+    """Load requested PNG templates (`<name>.png` or direct path) across ordered search dirs."""
     if not names:
         return {}
+    search_dirs: list[Path] = []
+    if isinstance(root_dir, Path):
+        search_dirs = [root_dir]
+    elif root_dir is not None:
+        search_dirs = [d for d in root_dir if d is not None]
     loaded: dict[str, TemplateWithMask] = {}
     for name in names:
         candidates: list[Path] = []
         raw_path = Path(name)
         if raw_path.is_absolute():
             candidates.append(raw_path)
-        elif root_dir is not None:
-            candidates.append(root_dir / f"{name}.png")
-            candidates.append(root_dir / name)
+        else:
+            for directory in search_dirs:
+                candidates.append(directory / f"{name}.png")
+                candidates.append(directory / name)
         for path in candidates:
             tpl = load_template_with_mask(path)
             if tpl is not None:
                 loaded[name] = tpl
                 break
         else:
-            logger.warning("Support template not found for %r under %s", name, root_dir)
+            logger.warning("Support template not found for %r under %s", name, search_dirs)
     return loaded
 
 
@@ -100,10 +107,42 @@ class SupportSession:
     max_iterations: int = 80
     clock: Callable[[], float] = time.monotonic
     sleeper: Callable[[float], None] = time.sleep
+    stop_event: threading.Event | None = None
     last_stop_reason: str = ""
 
     def __post_init__(self) -> None:
         self.state_machine = SupportSelectionStateMachine(self.policy)
+
+    def is_stopping(self, context: Context | None = None) -> bool:
+        if self.stop_event is not None and self.stop_event.is_set():
+            return True
+        if context is not None:
+            tasker = getattr(context, "tasker", None)
+            if tasker is not None and getattr(tasker, "stopping", False) is True:
+                return True
+        return False
+
+    def sleep(self, seconds: float, context: Context | None = None) -> bool:
+        """Sleep up to `seconds`; returns True if interrupted by stop request."""
+        if seconds <= 0:
+            return self.is_stopping(context)
+        if self.sleeper is not time.sleep:
+            self.sleeper(seconds)
+            return self.is_stopping(context)
+        if self.stop_event is not None:
+            if self.stop_event.is_set():
+                return True
+            if self.stop_event.wait(seconds):
+                return True
+            return self.is_stopping(context)
+        deadline = time.monotonic() + seconds
+        while True:
+            if self.is_stopping(context):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
 
     def reset_for_new_run(self, *, reset_cooldown: bool = False) -> None:
         self.state_machine.reset(reset_cooldown=reset_cooldown)
@@ -116,10 +155,12 @@ class SupportSession:
         *,
         support_image_dir: Path | None = None,
         user_templates_dir: Path | None = None,
+        extra_ce_dirs: Sequence[Path | None] = (),
         ocr_engine: OcrEngine | None = None,
         action_delay_sec: float = 0.45,
         scroll_settle_sec: float = 0.55,
         refresh_settle_sec: float = 1.4,
+        stop_event: threading.Event | None = None,
     ) -> SupportSession:
         needs_ocr = _policy_needs_ocr(policy)
         effective_ocr = (
@@ -131,18 +172,27 @@ class SupportSession:
             support_image_dir, ocr_engine=effective_ocr
         )
         servant_root = user_templates_dir / "servants" if user_templates_dir else None
-        ce_root = user_templates_dir / "ces" if user_templates_dir else None
+        ce_roots: list[Path | None] = [
+            user_templates_dir / "ces" if user_templates_dir else None,
+            *extra_ce_dirs,
+        ]
         all_servant_templates = tuple(
             dict.fromkeys((*policy.servants, *policy.ascension_portraits))
+        )
+        all_ce_templates = tuple(
+            dict.fromkeys(
+                (*policy.craft_essences, *policy.grand_normal_ces, *policy.grand_reward_ces)
+            )
         )
         return cls(
             policy=policy,
             scanner=scanner,
             servant_templates=load_named_templates(servant_root, all_servant_templates),
-            ce_templates=load_named_templates(ce_root, policy.craft_essences),
+            ce_templates=load_named_templates(ce_roots, all_ce_templates),
             action_delay_sec=action_delay_sec,
             scroll_settle_sec=scroll_settle_sec,
             refresh_settle_sec=refresh_settle_sec,
+            stop_event=stop_event,
             max_iterations=max(120, (policy.max_updates + 1) * (policy.swipes_per_update + 6)),
         )
 
@@ -201,11 +251,16 @@ def _click(
     context: Context,
     pos: tuple[int, int],
     delay_sec: float,
-    sleeper: Callable[[float], None],
+    session: SupportSession,
 ) -> bool:
+    if session.is_stopping(context):
+        return False
     ok = bool(context.tasker.controller.post_click(pos[0], pos[1]).wait().succeeded)
+    if session.is_stopping(context):
+        return False
     if ok and delay_sec > 0:
-        sleeper(delay_sec)
+        if session.sleep(delay_sec, context):
+            return False
     return ok
 
 
@@ -218,6 +273,8 @@ class FgoM3SupportSelectAction(CustomAction):
         self._on_stop_reason = on_stop_reason
 
     def _select_initial_class(self, context: Context) -> bool:
+        if self._session.is_stopping(context):
+            return False
         target_class = self._session.policy.support_class
         if target_class in (SupportClass.NONE,):
             return True
@@ -225,7 +282,7 @@ class FgoM3SupportSelectAction(CustomAction):
         if pos is None:
             return True
         logger.info("Switching to support class tab: %s", target_class.value)
-        return _click(context, pos, self._session.action_delay_sec, self._session.sleeper)
+        return _click(context, pos, self._session.action_delay_sec, self._session)
 
     def _stop_with_reason(self, context: Context, node_name: str, reason: str) -> None:
         self._session.last_stop_reason = reason
@@ -258,15 +315,17 @@ class FgoM3SupportSelectAction(CustomAction):
     ) -> SupportScreenSnapshot | None:
         """Click '技能显示切换' (up to 2 times) until the list shows `desired` skill mode."""
         for _ in range(2):
+            if self._session.is_stopping(context):
+                return None
             if not _click(
                 context,
                 SupportCoords720p.SKILL_DISPLAY_TOGGLE,
                 max(self._session.action_delay_sec, 0.55),
-                self._session.sleeper,
+                self._session,
             ):
                 return None
             img = _screencap_fresh(context)
-            if img is None:
+            if img is None or self._session.is_stopping(context):
                 return None
             snap = self._scan_frame(
                 img, enable_ocr=enable_ocr, read_skill_levels=read_skill_levels
@@ -353,8 +412,10 @@ class FgoM3SupportSelectAction(CustomAction):
         prev_list_crop: np.ndarray | None = None
         last_was_scroll = False
         for step in range(self._session.max_iterations):
+            if self._session.is_stopping(context):
+                return CustomAction.RunResult(success=False)
             img = _screencap_fresh(context)
-            if img is None:
+            if img is None or self._session.is_stopping(context):
                 return CustomAction.RunResult(success=False)
 
             snapshot = self._scan_frame(
@@ -422,11 +483,13 @@ class FgoM3SupportSelectAction(CustomAction):
                     context,
                     decision.row.click_point,
                     self._session.action_delay_sec,
-                    self._session.sleeper,
+                    self._session,
                 )
                 return CustomAction.RunResult(success=ok)
 
             if decision.kind is SupportActionKind.SCROLL_DOWN:
+                if self._session.is_stopping(context):
+                    return CustomAction.RunResult(success=False)
                 ctrl = context.tasker.controller
                 sx, sy = SupportCoords720p.SCROLL_SWIPE_START
                 ex, ey = SupportCoords720p.SCROLL_SWIPE_END
@@ -437,35 +500,37 @@ class FgoM3SupportSelectAction(CustomAction):
                     .wait()
                     .succeeded
                 )
-                if not ok:
+                if not ok or self._session.is_stopping(context):
                     return CustomAction.RunResult(success=False)
                 if self._session.scroll_settle_sec > 0:
-                    self._session.sleeper(self._session.scroll_settle_sec)
+                    if self._session.sleep(self._session.scroll_settle_sec, context):
+                        return CustomAction.RunResult(success=False)
                 last_was_scroll = True
                 continue
 
             if decision.kind is SupportActionKind.SWITCH_CLASS and decision.target_class:
                 pos = SupportCoords720p.CLASS_TABS[decision.target_class]
-                if not _click(context, pos, self._session.action_delay_sec, self._session.sleeper):
+                if not _click(context, pos, self._session.action_delay_sec, self._session):
                     return CustomAction.RunResult(success=False)
                 continue
 
             if decision.kind is SupportActionKind.REFRESH:
                 if decision.wait_seconds > 0:
                     logger.info("Waiting %.2fs for support refresh cooldown", decision.wait_seconds)
-                    self._session.sleeper(decision.wait_seconds)
+                    if self._session.sleep(decision.wait_seconds, context):
+                        return CustomAction.RunResult(success=False)
                 if not _click(
                     context,
                     SupportCoords720p.REFRESH_BUTTON,
                     self._session.action_delay_sec,
-                    self._session.sleeper,
+                    self._session,
                 ):
                     return CustomAction.RunResult(success=False)
                 if not _click(
                     context,
                     SupportCoords720p.REFRESH_CONFIRM_YES,
                     self._session.refresh_settle_sec,
-                    self._session.sleeper,
+                    self._session,
                 ):
                     return CustomAction.RunResult(success=False)
                 self._session.state_machine.record_refresh(self._session.clock())
@@ -474,17 +539,18 @@ class FgoM3SupportSelectAction(CustomAction):
                 continue
 
             if decision.kind is SupportActionKind.FALLBACK_FIRST:
-                _click(
+                if not _click(
                     context,
                     SupportCoords720p.SCROLL_TOP_CLICK,
                     self._session.action_delay_sec,
-                    self._session.sleeper,
-                )
+                    self._session,
+                ):
+                    return CustomAction.RunResult(success=False)
                 ok = _click(
                     context,
                     SupportCoords720p.FIRST_SUPPORT_FALLBACK,
                     self._session.action_delay_sec,
-                    self._session.sleeper,
+                    self._session,
                 )
                 return CustomAction.RunResult(success=ok)
 

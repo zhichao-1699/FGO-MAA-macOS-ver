@@ -1,5 +1,6 @@
 """Pure support selection rules and refresh bookkeeping."""
 
+import unicodedata
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -73,6 +74,8 @@ class SupportPolicy(BaseModel):
     also_check_all: bool = False
     servants: tuple[str, ...] = ()
     craft_essences: tuple[str, ...] = ()
+    grand_normal_ces: tuple[str, ...] = ()
+    grand_reward_ces: tuple[str, ...] = ()
     mlb_only: bool = False
     mlb_mode: MlbFilterMode = MlbFilterMode.ANY
     servant_names: tuple[str, ...] = ()
@@ -161,8 +164,8 @@ class SupportDecision(BaseModel):
 
 
 def _matches_np_query(query: str, actual: str) -> bool:
-    nq = "".join(c for c in query.casefold() if c.isalnum())
-    na = "".join(c for c in actual.casefold() if c.isalnum())
+    nq = "".join(c for c in unicodedata.normalize("NFKC", query).casefold() if c.isalnum())
+    na = "".join(c for c in unicodedata.normalize("NFKC", actual).casefold() if c.isalnum())
     if not nq or not na:
         return False
     if nq in na:
@@ -191,7 +194,7 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
     """Return True if a scanned support row satisfies every requirement in `policy`."""
 
     def normalize(text: str) -> str:
-        return "".join(c for c in text.casefold() if c.isalnum())
+        return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
 
     if policy.servant_names and not any(
         normalize(query) and normalize(query) in normalize(row.servant_name)
@@ -233,18 +236,34 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
     ):
         return False
     if policy.mlb_mode == MlbFilterMode.NON_MLB_ONLY:
-        active = [(row.matched_ce, row.is_mlb)]
-        if row.is_grand:
-            active.extend(
-                (
-                    (row.grand_normal_ce, row.grand_normal_mlb),
-                    (row.grand_reward_ce, row.grand_reward_mlb),
+        if row.is_grand and (policy.grand_normal_ces or policy.grand_reward_ces):
+            if (
+                policy.grand_normal_ces
+                and row.grand_normal_ce in policy.grand_normal_ces
+                and row.grand_normal_mlb
+            ):
+                return False
+            if (
+                policy.grand_reward_ces
+                and row.grand_reward_ce in policy.grand_reward_ces
+                and row.grand_reward_mlb
+            ):
+                return False
+        else:
+            active = [(row.matched_ce, row.is_mlb)]
+            if row.is_grand:
+                active.extend(
+                    (
+                        (row.grand_normal_ce, row.grand_normal_mlb),
+                        (row.grand_reward_ce, row.grand_reward_mlb),
+                    )
                 )
-            )
-        if any(
-            mlb for ce, mlb in active if not policy.craft_essences or ce in policy.craft_essences
-        ):
-            return False
+            if any(
+                mlb
+                for ce, mlb in active
+                if not policy.craft_essences or ce in policy.craft_essences
+            ):
+                return False
     if (
         (policy.friends_only and not row.is_friend)
         or (policy.servants and row.matched_servant not in policy.servants)
@@ -280,6 +299,28 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
     ):
         return False
     if row.is_grand:
+        if policy.grand_normal_ces or policy.grand_reward_ces:
+            has_n = bool(policy.grand_normal_ces)
+            has_r = bool(policy.grand_reward_ces)
+            normal_ok = (
+                row.grand_normal_ce in policy.grand_normal_ces
+                and (not policy.mlb_only or row.grand_normal_mlb)
+                if has_n
+                else False
+            )
+            reward_ok = (
+                row.grand_reward_ce in policy.grand_reward_ces
+                and (not policy.mlb_only or row.grand_reward_mlb)
+                if has_r
+                else False
+            )
+            if has_n and has_r:
+                # Dual-slot Grand support: BOTH normal and reward CEs must match their
+                # respective candidate lists; never accept a single-slot hit.
+                return normal_ok and reward_ok
+            if has_n:
+                return normal_ok
+            return reward_ok
         if policy.craft_essences:
             normal_ok = row.grand_normal_ce in policy.craft_essences and (
                 not policy.mlb_only or row.grand_normal_mlb
@@ -301,6 +342,55 @@ def matches_support_policy(row: SupportRowCandidate, policy: SupportPolicy) -> b
         (policy.craft_essences and row.matched_ce not in policy.craft_essences)
         or (policy.mlb_only and not row.is_mlb)
     )
+
+
+def support_ce_priority_rank(
+    row: SupportRowCandidate, policy: SupportPolicy
+) -> tuple[int, int, int]:
+    """Return ordered CE preference rank (lower is better) from front-to-back candidate lists."""
+    inf = 999
+    if row.is_grand and (policy.grand_normal_ces or policy.grand_reward_ces):
+        n_rank = (
+            policy.grand_normal_ces.index(row.grand_normal_ce)
+            if (
+                policy.grand_normal_ces
+                and row.grand_normal_ce in policy.grand_normal_ces
+                and (not policy.mlb_only or row.grand_normal_mlb)
+            )
+            else inf
+        )
+        r_rank = (
+            policy.grand_reward_ces.index(row.grand_reward_ce)
+            if (
+                policy.grand_reward_ces
+                and row.grand_reward_ce in policy.grand_reward_ces
+                and (not policy.mlb_only or row.grand_reward_mlb)
+            )
+            else inf
+        )
+        if policy.grand_normal_ces and policy.grand_reward_ces:
+            return (n_rank + r_rank, n_rank, r_rank)
+        return (0, min(n_rank, r_rank), n_rank)
+    if policy.craft_essences:
+        if row.is_grand:
+            n_rank = (
+                policy.craft_essences.index(row.grand_normal_ce)
+                if row.grand_normal_ce in policy.craft_essences
+                else inf
+            )
+            r_rank = (
+                policy.craft_essences.index(row.grand_reward_ce)
+                if row.grand_reward_ce in policy.craft_essences
+                else inf
+            )
+            return (0, min(n_rank, r_rank), n_rank)
+        c_rank = (
+            policy.craft_essences.index(row.matched_ce)
+            if row.matched_ce in policy.craft_essences
+            else inf
+        )
+        return (0, c_rank, c_rank)
+    return (0, 0, 0)
 
 
 class SupportSelectionStateMachine:
@@ -352,10 +442,15 @@ class SupportSelectionStateMachine:
                 row for row in snapshot.rows if matches_support_policy(row, self.policy)
             ]
             if matching_rows:
-                # Non-friends are allowed when friends_only=False; prefer friends if both match.
+                # Prefer earlier CE candidates in ordered priority, then friends, then score.
                 best = min(
                     matching_rows,
-                    key=lambda r: (not r.is_friend, -r.servant_score, r.row_index),
+                    key=lambda r: (
+                        support_ce_priority_rank(r, self.policy),
+                        not r.is_friend,
+                        -r.servant_score,
+                        r.row_index,
+                    ),
                 )
                 return SupportDecision(kind=SupportActionKind.SELECT_ROW, row=best)
             if (

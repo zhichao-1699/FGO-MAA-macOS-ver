@@ -1,0 +1,422 @@
+[
+  {
+    "sn": "2300500",
+    "form_label": "全灵基",
+    "display_names": [
+      "Archetype: Earth",
+      "爱尔奎特·布伦史塔德"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基名（自动合并匹配）"
+  },
+  {
+    "sn": "2300900",
+    "form_label": "全灵基",
+    "display_names": [
+      "谜之代行者C.I.E.L",
+      "教教我吧！希耶尔老师",
+      "星之希耶尔"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基名（自动合并匹配）"
+  },
+  {
+    "sn": "4000100",
+    "form_label": "1-2破(大总统·主攻型)",
+    "display_names": [
+      "U-奥尔加玛丽"
+    ],
+    "np_names": [
+      "既已过去的人理之终"
+    ],
+    "distinct_kit": true,
+    "distinguish_by": "name",
+    "kit_summary": "自充300%/锁卡/七骑特攻"
+  },
+  {
+    "sn": "4000100",
+    "form_label": "3-4破(所长·辅助型)",
+    "display_names": [
+      "奥尔加玛丽·阿尼姆斯菲亚"
+    ],
+    "np_names": [
+      "既已过去的人理之终"
+    ],
+    "distinct_kit": true,
+    "distinguish_by": "name",
+    "kit_summary": "全队充能/攻暴/Extra特攻"
+  },
+  {
+    "sn": "2800900",
+    "form_label": "全灵基",
+    "display_names": [
+      "Phantasmoon",
+      "Space Phantasmoon",
+      "S·Phantasmoon",
+      "Santasmoon"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基名（自动合并匹配）"
+  },
+  {
+    "sn": "304800",
+    "form_label": "1-2破(单体蓝)",
+    "display_names": [
+      "妖精骑士兰斯洛特",
+      "梅柳齐娜"
+    ],
+    "np_names": [
+      "尚未知晓的无垢湖光"
+    ],
+    "distinct_kit": true,
+    "distinguish_by": "np",
+    "kit_summary": "异宝具模组（单体蓝）· 通过宝具名区分"
+  },
+  {
+    "sn": "304800",
+    "form_label": "3-4破(光炮红)",
+    "display_names": [
+      "梅柳齐娜"
+    ],
+    "np_names": [
+      "无人知晓的无垢搏动"
+    ],
+    "distinct_kit": true,
+    "distinguish_by": "np",
+    "kit_summary": "异宝具模组（光炮红）· 通过宝具名区分"
+  },
+  {
+    "sn": "205000",
+    "form_label": "1-2破(单体蓝)",
+    "display_names": [
+      "托勒密"
+    ],
+    "np_names": [
+      "王之书库"
+    ],
+    "distinct_kit": true,
+    "distinguish_by": "np",
+    "kit_summary": "异宝具模组（单体蓝）· 通过宝具名区分"
+  },
+  {
+    "sn": "205000",
+    "form_label": "3破(光炮红)",
+    "display_names": [
+      "托勒密"
+    ],
+    "np_names": [
+      "月所未知，久远之光"
+    ],
+    "distinct_kit": true,
+    "distinguish_by": "np",
+    "kit_summary": "异宝具模组（光炮红）· 通过宝具名区分"
+  },
+  {
+    "sn": "105000",
+    "form_label": "全灵基",
+    "display_names": [
+      "巴格斯特",
+      "妖精骑士高文"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "106100",
+    "form_label": "全灵基",
+    "display_names": [
+      "理查一世",
+      "狮心王"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "204300",
+    "form_label": "全灵基",
+    "display_names": [
+      "芭万·希",
+      "妖精骑士崔斯坦"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "204800",
+    "form_label": "全灵基",
+    "display_names": [
+      "杜尔伽",
+      "迦梨"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "204900",
+    "form_label": "全灵基",
+    "display_names": [
+      "ＵＤＫ－巴格斯特",
+      "巴格斯特",
+      "妖精骑士巴格斯特"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "305700",
+    "form_label": "全灵基",
+    "display_names": [
+      "比肖内",
+      "比肖内〔乌洛波洛斯转变〕"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "306000",
+    "form_label": "全灵基",
+    "display_names": [
+      "美游·艾德费尔特",
+      "美游"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "405200",
+    "form_label": "全灵基",
+    "display_names": [
+      "武田晴信",
+      "武田信玄"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "505300",
+    "form_label": "全灵基",
+    "display_names": [
+      "雨之魔女梣",
+      "救世主梣",
+      "水妃摩根"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "604000",
+    "form_label": "全灵基",
+    "display_names": [
+      "冲田总司",
+      "冲田·J·总司"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "704400",
+    "form_label": "全灵基",
+    "display_names": [
+      "千利休",
+      "驹姬"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "901100",
+    "form_label": "全灵基",
+    "display_names": [
+      "阿摩耳〔卡莲〕",
+      "阿摩耳",
+      "卡莲",
+      "神卡莲"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "901700",
+    "form_label": "全灵基",
+    "display_names": [
+      "梅柳齐娜",
+      "梅柳齐娜·翁蒂娜"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "1001100",
+    "form_label": "全灵基",
+    "display_names": [
+      "马纳南·麦克·利尔〔巴泽特〕",
+      "巴泽特",
+      "马纳南·麦克·利尔"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "1001500",
+    "form_label": "全灵基",
+    "display_names": [
+      "言峰绮礼",
+      "拉斯普京",
+      "言峰神父"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "1001700",
+    "form_label": "全灵基",
+    "display_names": [
+      "响＆千键",
+      "阿昙矶良",
+      "天狼星"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "1100700",
+    "form_label": "全灵基",
+    "display_names": [
+      "魔王信长",
+      "织田信长",
+      "织田吉法师"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "1100900",
+    "form_label": "全灵基",
+    "display_names": [
+      "太空伊什塔尔",
+      "阿斯塔蒂",
+      "伊什塔尔・阿斯塔蒂"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "2300300",
+    "form_label": "全灵基",
+    "display_names": [
+      "吉娜可·加里吉利",
+      "伟大的石像神"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "2300600",
+    "form_label": "全灵基",
+    "display_names": [
+      "ＢＢ迪拜",
+      "ＢＢ宇宙",
+      "黄金ＢＢ"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "2301100",
+    "form_label": "全灵基",
+    "display_names": [
+      "玉兔",
+      "两仪式",
+      "玉兔辉夜"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "2800500",
+    "form_label": "全灵基",
+    "display_names": [
+      "特诺奇蒂特兰",
+      "特拉洛克",
+      "维齐洛波奇特利"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "2800600",
+    "form_label": "全灵基",
+    "display_names": [
+      "凯特·库·米可科尔",
+      "芭万·希",
+      "妖精骑士崔斯坦"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  },
+  {
+    "sn": "3300200",
+    "form_label": "全灵基",
+    "display_names": [
+      "埃列什基伽勒",
+      "安基埃列什基伽勒",
+      "太空埃列什基伽勒"
+    ],
+    "np_names": [],
+    "distinct_kit": false,
+    "distinguish_by": "none",
+    "kit_summary": "同模组多灵基显示名（自动合并匹配）"
+  }
+]

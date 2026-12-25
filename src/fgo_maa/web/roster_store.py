@@ -14,11 +14,35 @@ from fgo_maa.domain.roster import (
     DEFAULT_BOND_CE_CATALOG,
     OwnedBondCe,
     OwnedServantRecord,
+    ServantTraitVariant,
     default_servant_cost,
     normalize_atlas_traits,
 )
 
 ATLAS_CN_NICE_SERVANT_URL = "https://api.atlasacademy.io/export/CN/nice_servant.json"
+
+# Exact CN costume display names for servants whose costumes change Bond CE traits/attributes.
+KNOWN_COSTUME_NAMES: dict[str, str] = {
+    "102830": "斩首兔女郎",
+    "102840": "斩首兔女郎",
+    "102850": "斩首兔女郎",
+    "301330": "穿刺兔女郎",
+    "702830": "疯狂的兔子",
+    "800190": "圣骑士",
+    "800200": "圣骑士",
+    "1000730": "炼狱",
+    "1000930": "特拉特拉乌基的守卫",
+    "1000940": "黑暗Protea",
+    "2301130": "隐藏身份的太阳镜",
+}
+
+BOND_RELEVANT_TRAITS: frozenset[str] = frozenset(
+    {
+        t
+        for ce in DEFAULT_BOND_CE_CATALOG
+        for t in (*ce.required_traits, *ce.required_all_traits)
+    }
+)
 
 
 def _now() -> str:
@@ -40,8 +64,23 @@ class RosterStore:
                     mlb INTEGER NOT NULL, count INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS atlas_meta (
                     sn TEXT PRIMARY KEY, name TEXT, cost INTEGER, traits_json TEXT NOT NULL,
-                    avatar_url TEXT NOT NULL, updated_at TEXT NOT NULL);
+                    avatar_url TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    trait_variants_json TEXT NOT NULL DEFAULT '[]',
+                    bond_growth_json TEXT NOT NULL DEFAULT '[]');
             """)
+            cols = {
+                row[1] for row in self._db.execute("PRAGMA table_info(atlas_meta)").fetchall()
+            }
+            if "trait_variants_json" not in cols:
+                self._db.execute(
+                    "ALTER TABLE atlas_meta ADD COLUMN "
+                    "trait_variants_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "bond_growth_json" not in cols:
+                self._db.execute(
+                    "ALTER TABLE atlas_meta ADD COLUMN "
+                    "bond_growth_json TEXT NOT NULL DEFAULT '[]'"
+                )
             self._db.executemany(
                 "INSERT OR IGNORE INTO owned_bond_ces VALUES (?, ?, 1, 1)",
                 [
@@ -58,7 +97,13 @@ class RosterStore:
         with self._lock:
             records = (
                 {
-                    s.sn: dict(sn=s.sn, name=s.name, rarity=s.rarity, servant_class=s.servant_class)
+                    s.sn: dict(
+                        sn=s.sn,
+                        collection_no=s.collection_no,
+                        name=s.name,
+                        rarity=s.rarity,
+                        servant_class=s.servant_class,
+                    )
                     for s in catalog.servants
                     if s.sn
                 }
@@ -66,25 +111,36 @@ class RosterStore:
                 else {}
             )
             for sn, payload in self._db.execute("SELECT sn, payload FROM owned_servants"):
-                records.setdefault(sn, {}).update(json.loads(payload))
+                saved_item = json.loads(payload)
+                # Preserve catalog collection_no when stored row lacks one
+                if not saved_item.get("collection_no") and sn in records:
+                    saved_item.pop("collection_no", None)
+                records.setdefault(sn, {}).update(saved_item)
             for data in records.values():
                 data.setdefault("cost", default_servant_cost(data.get("rarity", 5), data["sn"]))
             by_name = {
                 data["name"]: sn for sn, data in records.items() if data.get("name")
             }
-            for sn, name, cost, traits, avatar in self._db.execute(
-                "SELECT sn, name, cost, traits_json, avatar_url FROM atlas_meta"
+            for sn, name, cost, traits, avatar, variants_json, bond_growth_json in self._db.execute(
+                "SELECT sn, name, cost, traits_json, avatar_url, trait_variants_json, "
+                "bond_growth_json FROM atlas_meta"
             ):
                 target_sn = sn if sn in records else by_name.get(name, sn)
                 if catalog and catalog.servants and target_sn not in records:
                     continue
                 data = records.setdefault(target_sn, dict(sn=target_sn, name=name or target_sn))
-                data.update(cost=cost, traits=json.loads(traits), avatar_url=avatar)
+                data.update(
+                    cost=cost,
+                    traits=json.loads(traits),
+                    trait_variants=json.loads(variants_json or "[]"),
+                    bond_growth=json.loads(bond_growth_json or "[]"),
+                    avatar_url=avatar,
+                )
                 if not data.get("name"):
                     data["name"] = name or target_sn
             return sorted(
                 (OwnedServantRecord.model_validate(data) for data in records.values()),
-                key=lambda s: (-s.rarity, s.sn),
+                key=lambda s: (s.collection_no == 0, s.collection_no, s.sn),
             )
 
     def get_servant(
@@ -112,6 +168,46 @@ class RosterStore:
         with self._lock, self._db:
             self._db.executemany("INSERT OR REPLACE INTO owned_servants VALUES (?, ?, ?)", rows)
         return len(rows)
+
+    def purge_legacy_collection_no_rows(self, catalog: GameDataCatalog | None) -> int:
+        """Delete ghost rows keyed by bare collection_no ('1'..'999') instead of real sn."""
+        if not catalog or not catalog.servants:
+            return 0
+        valid_sns = {s.sn for s in catalog.servants if s.sn}
+        # Only purge if catalog uses real multi-digit FGO SNs (not mock test SNs like '1', '2').
+        if any(sn.isdigit() and int(sn) < 1000 for sn in valid_sns):
+            return 0
+        with self._lock, self._db:
+            ghost_sns = [
+                row[0]
+                for row in self._db.execute("SELECT sn FROM owned_servants").fetchall()
+                if row[0].isdigit() and int(row[0]) < 1000 and row[0] not in valid_sns
+            ]
+            if ghost_sns:
+                self._db.executemany(
+                    "DELETE FROM owned_servants WHERE sn = ?",
+                    [(sn,) for sn in ghost_sns],
+                )
+            return len(ghost_sns)
+
+    def clear_servants(self) -> int:
+        """Delete all personal owned_servants rows (preserves master atlas_meta)."""
+        with self._lock, self._db:
+            cur = self._db.execute("DELETE FROM owned_servants")
+            return int(cur.rowcount or 0)
+
+    def reset_bond_ces(self) -> list[OwnedBondCe]:
+        """Reset personal Bond CE ownership back to defaults."""
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM owned_bond_ces")
+            self._db.executemany(
+                "INSERT OR REPLACE INTO owned_bond_ces VALUES (?, ?, 1, 1)",
+                [
+                    (ce.id, int(ce.id in {"lunchtime", "teatime", "portrait"}))
+                    for ce in DEFAULT_BOND_CE_CATALOG
+                ],
+            )
+            return self.list_bond_ces()
 
     def increment_servant_bond(
         self,
@@ -153,7 +249,10 @@ class RosterStore:
         with self._lock, self._db:
             self._db.executemany(
                 "INSERT OR REPLACE INTO owned_bond_ces VALUES (?, ?, ?, ?)",
-                [(i.ce_id, int(i.owned), int(i.mlb), i.count) for i in items],
+                [
+                    (i.ce_id, int(i.owned), int(i.mlb), max(1, i.count) if i.owned else i.count)
+                    for i in items
+                ],
             )
             return self.list_bond_ces()
 
@@ -162,11 +261,21 @@ class RosterStore:
         rows = []
         for sn, item in items.items():
             # Validate before opening a transaction so malformed imports cannot partially persist.
+            raw_variants = item.get("trait_variants") or ()
+            parsed_variants = tuple(
+                ServantTraitVariant.model_validate(v)
+                for v in raw_variants
+                if isinstance(v, Mapping) and v.get("form_label")
+            )
+            raw_growth = item.get("bond_growth") or ()
+            parsed_growth = tuple(int(x) for x in raw_growth if isinstance(x, int) and x >= 0)
             data = OwnedServantRecord(
                 sn=str(sn),
                 name=str(item.get("name", "")),
                 cost=item.get("cost", default_servant_cost(int(item.get("rarity", 5)), str(sn))),
                 traits=normalize_atlas_traits(item.get("traits", ())),
+                trait_variants=parsed_variants,
+                bond_growth=parsed_growth,
                 avatar_url=str(item.get("avatar_url", "")),
             )
             rows.append(
@@ -177,17 +286,34 @@ class RosterStore:
                     json.dumps(data.traits, ensure_ascii=False),
                     data.avatar_url,
                     stamp,
+                    json.dumps(
+                        [v.model_dump(mode="json") for v in data.trait_variants],
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(list(data.bond_growth)),
                 )
             )
         with self._lock, self._db:
             self._db.executemany(
-                "INSERT OR REPLACE INTO atlas_meta VALUES (?, ?, ?, ?, ?, ?)", rows
+                "INSERT OR REPLACE INTO atlas_meta VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows
             )
         return len(rows)
 
     def atlas_meta_count(self) -> int:
         with self._lock:
             return self._db.execute("SELECT COUNT(*) FROM atlas_meta").fetchone()[0]
+
+    def atlas_variant_count(self) -> int:
+        with self._lock:
+            return self._db.execute(
+                "SELECT COUNT(*) FROM atlas_meta WHERE trait_variants_json != '[]'"
+            ).fetchone()[0]
+
+    def atlas_bond_growth_count(self) -> int:
+        with self._lock:
+            return self._db.execute(
+                "SELECT COUNT(*) FROM atlas_meta WHERE bond_growth_json != '[]'"
+            ).fetchone()[0]
 
 
 def _extract_skill_info(
@@ -227,6 +353,152 @@ def _extract_skill_info(
     return names, icons, kinds
 
 
+def _format_stage_group_label(
+    stages: list[int], stage_names: dict[int, str], base_name: str
+) -> str:
+    """Format compact Chinese ascension stage label for stages in {1, 2, 3}."""
+    s_set = sorted(set(stages))
+    if s_set == [1, 2, 3]:
+        return "常规灵基"
+    if s_set == [1, 2]:
+        base_lbl = "第1-2灵基"
+    elif s_set == [2, 3]:
+        base_lbl = "第2-3灵基"
+    elif s_set == [1, 3]:
+        base_lbl = "第1/3灵基"
+    else:
+        base_lbl = f"第{'/'.join(str(x) for x in s_set)}灵基"
+    distinct_names = list(
+        dict.fromkeys(
+            stage_names[x]
+            for x in s_set
+            if x in stage_names and stage_names[x] and stage_names[x] != base_name
+        )
+    )
+    if len(distinct_names) == 1:
+        return f"{base_lbl}({distinct_names[0]})"
+    return base_lbl
+
+
+def _extract_traits_and_variants(
+    item: Mapping[str, Any],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Extract permanent traits (with unconditional traitAdd) and ascension/costume variants."""
+    base_name = str(item.get("name", "")).strip()
+    base_attr = str(item.get("attribute", ""))
+    base_traits = set(normalize_atlas_traits(item.get("traits", ()), base_attr))
+
+    # Include permanent unconditional traitAdd (e.g., 23 servants granted 兽科从者 in later updates)
+    perm_added: set[str] = set()
+    for entry in item.get("traitAdd") or ():
+        if not isinstance(entry, Mapping):
+            continue
+        limit_cnt = entry.get("limitCount", -1)
+        cond_type = str(entry.get("condType") or "none").lower()
+        if limit_cnt == -1 and cond_type in {"", "none"}:
+            perm_added.update(normalize_atlas_traits(entry.get("trait", ())))
+    base_traits.update(perm_added)
+
+    aa = item.get("ascensionAdd") or {}
+    ind = aa.get("individuality") or {}
+    asc_ind: Mapping[str, Any] = ind.get("ascension") or {}
+    cos_ind: Mapping[str, Any] = ind.get("costume") or {}
+    attr_aa = aa.get("attribute") or {}
+    asc_attr: Mapping[str, Any] = attr_aa.get("ascension") or {}
+    cos_attr: Mapping[str, Any] = attr_aa.get("costume") or {}
+    ow_names: Mapping[str, Any] = (aa.get("overWriteServantName") or {}).get("ascension") or {}
+
+    # Map FGO combat stages: Stage 1 = key '0', Stage 2 = key '1'/'2', Stage 3 = key '3'/'4'
+    stage_to_raw_key = {1: "0", 2: "1", 3: "3"}
+    stage_traits: dict[int, tuple[str, ...]] = {}
+    stage_names: dict[int, str] = {}
+    for stage, raw_k in stage_to_raw_key.items():
+        alt_k = "2" if stage == 2 else ("4" if stage == 3 else raw_k)
+        raw_t = asc_ind.get(raw_k) or asc_ind.get(alt_k)
+        st_attr = str(asc_attr.get(raw_k) or asc_attr.get(alt_k) or base_attr)
+        if raw_t:
+            tset = set(normalize_atlas_traits(raw_t, st_attr)) | perm_added
+            if st_attr != base_attr:
+                old_attr_cn = set(normalize_atlas_traits((), base_attr))
+                new_attr_cn = set(normalize_atlas_traits((), st_attr))
+                tset = (tset - old_attr_cn) | new_attr_cn
+        else:
+            tset = set(base_traits)
+            if st_attr != base_attr:
+                old_attr_cn = set(normalize_atlas_traits((), base_attr))
+                new_attr_cn = set(normalize_atlas_traits((), st_attr))
+                tset = (tset - old_attr_cn) | new_attr_cn
+        stage_traits[stage] = tuple(sorted(tset))
+        ow_nm = str(ow_names.get(raw_k) or ow_names.get(alt_k) or "").strip()
+        if ow_nm:
+            stage_names[stage] = ow_nm
+
+    # Group stages by their bond-relevant trait signature
+    by_bond_sig: dict[tuple[str, ...], list[int]] = {}
+    full_for_sig: dict[tuple[str, ...], tuple[str, ...]] = {}
+    for stage in (1, 2, 3):
+        t_full = stage_traits[stage]
+        sig = tuple(sorted(t for t in t_full if t in BOND_RELEVANT_TRAITS))
+        by_bond_sig.setdefault(sig, []).append(stage)
+        full_for_sig.setdefault(sig, t_full)
+
+    # Check costumes for distinct bond-relevant trait signatures
+    costume_groups: dict[tuple[str, ...], list[str]] = {}
+    costume_full: dict[tuple[str, ...], tuple[str, ...]] = {}
+    profile_costumes: Mapping[str, Any] = (item.get("profile") or {}).get("costume") or {}
+    all_cos_keys = list(dict.fromkeys([*cos_ind.keys(), *cos_attr.keys()]))
+    for ck in all_cos_keys:
+        raw_t = cos_ind.get(ck)
+        c_attr = str(cos_attr.get(ck) or base_attr)
+        if raw_t:
+            tset = set(normalize_atlas_traits(raw_t, c_attr)) | perm_added
+            if c_attr != base_attr:
+                old_attr_cn = set(normalize_atlas_traits((), base_attr))
+                new_attr_cn = set(normalize_atlas_traits((), c_attr))
+                tset = (tset - old_attr_cn) | new_attr_cn
+        elif c_attr != base_attr:
+            old_attr_cn = set(normalize_atlas_traits((), base_attr))
+            new_attr_cn = set(normalize_atlas_traits((), c_attr))
+            tset = (set(base_traits) - old_attr_cn) | new_attr_cn
+        else:
+            continue
+        t_full = tuple(sorted(tset))
+        sig = tuple(sorted(t for t in t_full if t in BOND_RELEVANT_TRAITS))
+        if sig in by_bond_sig:
+            continue
+        cm = profile_costumes.get(str(ck)) or {}
+        cname = (
+            str(cm.get("shortName") or cm.get("name") or "").strip()
+            or KNOWN_COSTUME_NAMES.get(str(ck), f"灵衣#{ck}")
+        )
+        lbl = f"灵衣「{cname}」"
+        costume_groups.setdefault(sig, [])
+        if lbl not in costume_groups[sig]:
+            costume_groups[sig].append(lbl)
+        costume_full.setdefault(sig, t_full)
+
+    # Combine ascension variants + distinct costume variants
+    total_distinct = len(by_bond_sig) + len(costume_groups)
+    variants_out: list[dict[str, Any]] = []
+    if total_distinct >= 2:
+        for sig, stages in by_bond_sig.items():
+            variants_out.append(
+                {
+                    "form_label": _format_stage_group_label(stages, stage_names, base_name),
+                    "traits": list(full_for_sig[sig]),
+                }
+            )
+        for sig, clabels in costume_groups.items():
+            variants_out.append(
+                {
+                    "form_label": "/".join(clabels),
+                    "traits": list(costume_full[sig]),
+                }
+            )
+
+    return sorted(base_traits), variants_out
+
+
 def parse_atlas_nice_servants(raw_list: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     result = {}
     for item in raw_list:
@@ -238,12 +510,16 @@ def parse_atlas_nice_servants(raw_list: Sequence[Mapping[str, Any]]) -> dict[str
         sn = str(item["id"])
         faces = item.get("extraAssets", {}).get("faces", {}).get("ascension", {})
         skill_names, skill_icons, skill_kinds = _extract_skill_info(item.get("skills") or ())
+        traits, trait_variants = _extract_traits_and_variants(item)
         result[sn] = {
+            "collection_no": int(item.get("collectionNo") or 0),
             "name": str(item.get("name", "")),
             "cost": int(item.get("cost", default_servant_cost(int(item.get("rarity", 5)), sn))),
-            "traits": list(
-                normalize_atlas_traits(item.get("traits", ()), str(item.get("attribute", "")))
-            ),
+            "traits": traits,
+            "trait_variants": trait_variants,
+            "bond_growth": [
+                int(x) for x in (item.get("bondGrowth") or ()) if isinstance(x, int) and x >= 0
+            ],
             "avatar_url": str(faces.get("1") or next(iter(faces.values()), "")),
             "skill_names": skill_names,
             "skill_icons": skill_icons,
