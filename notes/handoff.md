@@ -1,63 +1,63 @@
-# 会话交接记录（2026-12-18）
+# fgo-maa 活架构与交接手册（2026-12-25）
 
-> 供新会话主控 Agent 无缝接续，无需重扫历史对话。开工前请先读本项目 `AGENTS.md` 与本文件。
+> 面向新会话主控 Agent 的现役系统全貌（仅保留当前真实代码与运行状态，已移除 M0–M4 过程流水账；历史日志见 `notes/archive/`）。
 
-## 1. 当前基线快照
-- **Git 状态**：`main` 分支干净、已同步推送至 `origin/main`（GitHub），无残留 `git worktree`。
-- **全量验证状态**：`.venv/bin/pytest` **722 passed (0 failed, 0 skipped)**，`.venv/bin/ruff check src tests` **All checks passed!**；前端 `web/` `tsc -b && vite build` 零错通过；架构边界干净（`domain/` 零 `maa/cv2/numpy`，`vision/` 零 `maa`）。
-- **已完成里程碑总览**：
-  - **M0 ~ M1**：`uv` + Python 3.12 + `maafw==6.0.0` 就绪；PlayCover `4.0.0.maa` + macOS 27.3 锁定默认 **`hybrid`** 通道（ScreenCaptureKit 裁 28pt 标题栏输出 `1280×720` + MaaTools v4 6 字节 `TUCH` 后台触控）；国服 720p 基础外循环与 `capture`/`crop`/`run` CLI 通关。
-  - **M2 ~ M3**：`BattlePlan` IR + YAML/FGA 导入器 + 选卡引擎（从者优先/色链/Mighty/EX/洗牌/动态从者追踪减员偏移）+ 无 OCR 切面检测 + 智能助战状态机与 720p 行扫描器。
-  - **M4 ~ M4.5**：`HookBus` 生命周期事件总线 + SQLite WAL 遥测/JSONL 导出 + 4 套任务规划器（抽箱/礼物盒/技能升级/每日队列）+ 发牌条件技能/逐槽多档暴击选卡/波次补刀/令咒回血 + 可控吃苹果顺延（含圣晶石硬锁）+ 满羁绊/掉落停机/防卡死看门狗 + BBchannel 从者/御主别名元数据（`GameDataCatalog`）。
-  - **M4.6（实机问题全修 + 实战需求增强，已通过 3 轮实机回归）**：
-    - `BUG-01~08` 全部修复并实机验证（首通退回、满破星标抗闪烁、连续出击茶壶/风暴罐双开关、多计局数修复、Telemetry `waves=3` 回填、`hooks/engine` 延迟导入解耦、全外循环 Watchdog、编队底部道具轮播防误判）。
-    - `REQ-01~10` 全部落地，除 `REQ-02`（冷启动自动进主界面，已过单测）外全部实机跑通：
-      - **Chaldea Laplace 分享链接直导**（`--chaldea-url`，联动 `GameDataCatalog` 自动剔除非单体技能多余目标）；
-      - **Apple Vision 离线 OCR 智能助战**：纯 OCR 提取从者名、等级（含 `120/120` 容错与合并框剥离）、宝具等级、星盘分值（`+62`）、5 附加技能与三态满破；290px 安全滑距不漏行；关闭强制好友限制（好友软优先）；**已彻底移除 `fallback=first`**（`SupportFallbackMode` 仅保留 `manual` / `abort`，默认单轮 25 次下滑、5 次刷新，新增 `--support-max-updates`）；
-      - **满 9 绊停机**（`--stop-on-bond-9`，第 9 颗宝石右半 HSV 视觉 + `NEXT` OCR 双保险）；
-      - **编队页双开关弹窗**（「道具自动使用设定」同时设置风暴罐 + 星见茶壶）与连续出击双开关；
-      - **自动退回选关 & 续刷「上次执行」**（`--close-repeat-on-stop` + `QuestList_ClickLastPlayed`）；
-      - **战斗内自动关闭「技能使用确认」**（`--auto-disable-skill-confirm`，已按真实国服 720p 战斗菜单标定：入口 `(1192, 205)` → `技能使用确认` 单圆开关 `(899, 383)` → 关闭 `✕ (1176, 114)`，实机主动开启后成功触发自动关闭并完成 3T）。
-  - **M4.7-Grand（冠位战助战/编队 + 多形态筛选，实机通过）**：
-    - 裁入 3 张国服 720p 冠位模板（`grand_indicator.png`、圆形掩码 `grand_bond_np.png`、前景掩码 `grand_bond_default.png`），精确重标 3 礼装槽位坐标，区分普通本冠位蓝框（`is_grand=False`）与冠位战 3 礼装行（`is_grand=True`）；
-    - 新增双星盘 `+62/+16`（`class_score` + `grand_score` / `--support-min-grand-score`）、宝具名提取与组合筛选（`--support-np-name`，含单字 OCR 滑窗容错）、同模组异名灵基自动展开（`expand_servant_display_names` / `--exact-support-name`，含妖兰/托勒密多模组按宝具名精确分流）、以及滑出冠位区提前刷新（`no_more_grand`）；
-    - 实机核验冠位编队页 `Party_StartQuest`（`1.000`）与底部风暴罐/茶壶双开关弹窗完全兼容，并完成「冠位助战筛选 → 进入冠位编队页停机（未进战）」实机验证；
-    - 完成 `REQ-11` 主被动技能识别与「技能显示切换」`(847, 130)` 联动：在冠位战与「术之修炼场 初级」双场景实采核验，实现标题黄/青标零 OCR 模式识别、单槽暗锁判 `0` + `skill_ten.png` 极速判 `10` + 内缩黑边白字过滤单次批量 OCR 读 `1..9`（含 `6,10,6,6,10` 实测全对）、主被动双筛懒切换按行合并与 `--support-min-skill`；
-    - 完成 `REQ-13` 全局异常保护机制（`hooks/anomaly.py` + `FgoRunner` 外循环协同，CLI 默认开启）：覆盖日替刷新、登录助战友情点汇总、登录奖励、异常退标题、维护/持续断网、连续黑屏闪退与 PlayTools 断连/锁屏截屏失败，触发即留证并 `post_stop()`；全部 29 张国服 720p 实图 OCR 审计 **0 误报**。
-  - **M5.2 ~ M5.3（本地 Web 控制台重构 + Atlas CN 真实本地库 + `REQ-14` 从者仓库 + `REQ-15` 羁绊最大化配队器全量落地）**：
-    - `specs/M5.2-01-roster-and-bond-optimizer.md`（Codex 实现 + 主控审阅加固并核验 Atlas CN 实装数据）：`domain/roster.py`（从者练度模型、20 张核验自 Atlas CN `nice_equip.json` 的真实国服羁绊礼装含 9 张 +20% 特性/职阶 AND/OR 礼装、Atlas 特性汉化、Chaldea 账户 JSON 导入）、`domain/bond_optimizer.py`（普通战斗 / 冠位战 / 冠位柱子战三模式等价类压缩 + 分支定界求解器，400 从者 + 20 礼装 0.16s）、`web/roster_store.py`（SQLite `data/roster.db` 持久化 + Atlas CN 静态库解析与极速缓存 `data/atlas_cn/compact_servants.json`）+ 55 项单测；
-    - 领域与后端扩展（`domain/plan.py`、`battle_actions.py`、`web/{schemas,coordinator,app}.py` + `test_m52_web_api.py`）：支持 6 敌方目标（`TargetEnemyAction.enemy 1..6` + `ENEMY_TARGETS_6`）、`CardSlotRule.command_codes`、`/api/catalog/servants?sn=` 精确查询（返回真实头像、技能图标与精确 `single_ally` 目标）、`/api/catalog/master-equips`（26 套真实御主礼装与技能图标）、`/api/catalog/command-codes`（212 张国服指令纹章）、Chaldea 链接解析同步提取编队从者与御主礼装、`RunCoordinator` 羁绊升级自动回写仓库、全套 `/api/roster/*` 与 `/api/optimizer/bond` 接口；
-    - 前端 6 页终版体验：`编队与执行`（默认首页：普通/冠位战/冠位柱子战、6 槽拖拽换位含助战拖后排、真实头像与技能图标、冠位羁绊礼装「无/NP50%/羁绊效果」三选一小方框、原生分组全显礼装下拉、左右分栏可视化剧本操作台+模态选人弹窗+3敌/6敌切换+令咒归位御主区+BBC式暴击/纹章/宝具混排策略、紧凑刷本统筹底栏且移除圣晶石）→ `剧本工坊`（直推执行页）→ `智能助战` → `从者仓库` → `羁绊配队`（6 槽编队式所见即所得锁定 + 真实国服礼装库 + 一键应用）→ `调试与记录`（末位纯日志/历史/异常留证页，无 KPI 卡片）。
+## 1. 当前基线
+- **Git 仓库**：独立仓库 `git@github.com:zhichao-1699/FGO-automation-from-MAA-framework.git`（分支 `main`，干净基线）。
+- **验证状态**：`.venv/bin/pytest` **741 passed**，`.venv/bin/ruff check src tests` 0 错误，`cd web && npm run build`（`tsc -b && vite build`）通过。
+- **架构纯度**：`test_domain_purity` 强制保证 `domain/` 不依赖 `maa/cv2/numpy/sqlite3/fastapi/urllib/httpx`；`vision/` 零 `maa`。
 
-## 2. 本机实机环境与关键备忘
-1. **当前 PlayCover FGO 实机状态**（2026-12-18 04:02 测试收尾后）：
-   - 停留在国服 **每日任务列表页**（顶部「上次执行」为 `每日替换 搜集种火<剑·骑篇> 初级`，AP `123/150`）；
-   - 游戏内 **技能使用确认 = 关**，**星见茶壶 = 关**，**风暴罐 = 关**；
-   - 测试 3T 阵容：1 号位摩根（`SN 704000`）+ 2 号位助战公主（`SN 2300500`，1/3 破显示 `Archetype: Earth`，2 破显示 `爱尔奎特·布伦史塔德`）+ 3 号位奥伯龙（`SN 2800100`）；实测可用 Chaldea Laplace 分享链接记录在会话及单测中。
-2. **沙盒与实机执行规则**：
-   - 离线单测与 lint 在标准沙盒内运行：`.venv/bin/pytest`、`.venv/bin/ruff check src tests`；
-   - 实机 `fgo-maa probe/capture/run`、**Apple Vision OCR**（沙盒拦截 IOSurface 会报 `Failed to create CVPixelBuffer`）、`codex exec`、`git push` 须用 `BypassSandbox: true`（首次调用自动编译并缓存二进制到 `/tmp/fgo-maa-vision-ocr-<hash>`，后续单帧 ~0.3s）。
-3. **本机未提交复用目录（均在 `.gitignore`）**：
-   - `refs/`：上游只读浅克隆（`MaaFramework`、`FGA`、`MaaAssistantArknights`、`BBC/BBchannel`）；
-   - `tests/fixtures/`：720p 国服实采夹具（含最新 `battle_settings/{battle_menu_01,battle_menu_on_01}.png`、`battle_idle/skill_confirm_dialog_01.png`、`party/party_item_dialog_01.png`、`repeat/`、`support/`、`ap_refill/`）；
-   - `assets/support_templates/`：个人助战头像/礼装模板（不提交）。
-4. **PlayCover 偶发 `-54` 权限修复**：本体在 `~/Library/Containers/io.playcover.PlayCover/Applications/com.bilibili.fatego.app`，同步 `Info.plist` 至 `~/Applications/PlayCover/命运-冠位指定.app/Info.plist` 即可。
+## 2. 三层存储隔离架构（`src/fgo_maa/web/storage.py`）
+通过 `resolve_storage_layout()` 严格隔离，支持分享框架+总库而互不污染个人数据：
 
-## 3. 多 Agent（Antigravity ↔ Codex）标准派单配方
-仅把**接口定死、与页面无关的独立后端/算法模块**交给 Codex，固定流程：
-1. 主控写 `specs/<ID>.md`（白名单、签名、边界单测、验收命令）并提交到 `main`。
-2. 手动建独立 worktree：
-   `git -C /Volumes/Zhichao_Bak/codex/1-Tests/projects/202612-fgo-maa worktree add -b codex/<id> <scratch_dir>/wt-<id> main`
-3. 固定档位派单（严禁擅自升降档，不要加 `--worktree`）：
-   `/opt/homebrew/bin/codex exec --ephemeral --approve-for-me -m gpt-6-astra -c model_reasoning_effort=medium -C <scratch_dir>/wt-<id> "Read specs/<ID>.md as your sole specification..."`
-   *(提醒 Codex 跑测透传 `PYTHONPATH=src /Volumes/Zhichao_Bak/codex/1-Tests/projects/202612-fgo-maa/.venv/bin/pytest ...`)*
-4. 交回必验：检查白名单 → 通读 `git diff` → 亲跑 `pytest` + `ruff` → fast-forward 合入 `main` → 清理 worktree/分支。
+| 层级 | 默认路径 | 环境变量覆盖 | 内容与分享策略 |
+| :--- | :--- | :--- | :--- |
+| **1. 运行框架** | 项目根（`src/`、`assets/`、`web/`） | — | 代码、720p 国服基础模板、编译后前端静态页（提交 Git） |
+| **2. 离线总库** | `database/master/` | `FGO_MAA_MASTER_DB_DIR` | 可离线打包分享：`servants.json`（451 从者，含 `collection_no`、`trait_variants` 及全量 451 名 `bond_growth` 0→15 经验表）、`equips.json`（2546 礼装含真实 `atk_max`）、`master_equips.json`（26 御主礼装）、`command_codes.json`（212 纹章）、`multi_form_servants.json`（33 多形态自动分类）、`ce_templates/`（23 内置 720p 助战礼装识别模板） |
+| **3. 个人库** | `user_data/` | `FGO_MAA_USER_DATA_DIR` | 严禁随框架分享：`roster.db`（个人从者/礼装仓库 SQLite）、`presets.json`（编队预设）、`run_settings.json`（独立刷本统筹参数）、`telemetry.db`（WAL 刷本遥测）、`logs/`、`support_templates/ces/`（用户自建助战礼装模板） |
 
-## 4. 下次会话直接接续入口
-1. **入口 A（当前主线）——Web 控制台实机联调与细节收口**：
-   - 用户通过 `fgo-maa web --port 8765` 实测新版前端（编队拖拽、可视化剧本编排、从者仓库 Chaldea 导入、羁绊最大化配队）后，按反馈微调交互并补实机验证：
-     - 6 敌关卡实机截图采集并精确标定 `BattleCoords720p.ENEMY_TARGETS_6`；
-     - 实机测试通过 Web 控制台发起一次完整 3T 刷本与软停/急停、`REQ-11` 主被动联动抽检，以及 `REQ-02` 冷启动过更新抽检；
-     - 按需补充「截屏框选裁切助战模板」或「灵基一览自动扫描入库」。
-2. **入口 B（扩展功能）**：
-   - 指令纹章视觉识别接入 `CommandCardParser`（当前 `CardSlotRule.command_codes` 已落入 IR 与 Web UI，实机自动识别纹章图标待采夹具后接入）。
+## 3. 后端代码地图（`src/fgo_maa/`）
+- **`controllers/`**：`factory.py`（三通道工厂，默认 `hybrid`）、`playtools.py`（ScreenCaptureKit 裁 28pt 标题栏 + MaaTools v4 6 字节 `TUCH`）、`launcher.py`（PlayCover 一键启动游戏到主界面）、`models.py`（仿真抖动 `jitter_px`/`jitter_sec` 与点击节拍配置）。
+- **`domain/`（纯逻辑，零外部 IO/框架依赖）**：
+  - `plan.py`：`BattlePlan` IR（含 3/6 敌方目标、`CardSlotRule.command_codes`、发牌条件技能、逐槽多档暴击/宝具选卡、波次补刀、令咒回血）。
+  - `battle_state.py` / `card_planner.py` / `servant_state.py`：战斗状态机、进阶选卡引擎（从者优先/色链/Mighty/EX/尾卡重排/洗牌/减员坐标偏移）。
+  - `support_policy.py`：助战筛选状态机；支持普通/冠位双礼装（4+4 有序备选，须通常位与奖励位**同时命中**后按前到后优先级择优）、双星盘（`class_score`/`grand_score`）、主被动 3+5 技能、宝具名、多形态灵基、`no_more_grand` 提前刷新；`SupportFallbackMode` 仅保留 `manual` / `abort`。
+  - `game_data.py`：BBchannel 别名库 + 多形态分类器（`distinct_kit_by_name` 如 U-奥尔加玛丽、`distinct_kit_by_np` 如妖兰/托勒密、`same_kit_multi_name` 共 33 组）。
+  - `refill_policy.py`：苹果顺延（金/银/青/铜顺序，硬锁不含圣晶石）与 `drain_remaining_ap`（跑完消耗剩余体力）。
+  - `roster.py`：从者练度模型（含 `bond_points`、`bond_limit`、`bond_growth`、`compute_bond_to_next()`）、**17 张国服羁绊礼装库**（`DEFAULT_BOND_CE_CATALOG`，已剔除 12C 2.5% 低效礼装；含 21 张英灵极点 `9311310..9311510` 与 10 张英灵肖像 `9400970..9401060` 映射）、**Chaldea v4 JSON 导入**（兼容 `cur`/`collection_no`/`bondLimit`/`grandSvt`）、**FGO `toplogin` 抓包响应直读**（`decode_fgo_capture_payload()` 纯 `re` 百分号解码 + `parse_fgo_capture_response()` 解析 `userSvtCollection`/`userSvt`/`userSvtStorage`/`userSvtAppendPassiveSkill*`/`userSvtGrand`）。
+  - `bond_optimizer.py`：普通 / 冠位战 / 冠位柱子战三模式分支定界求解器（336 从者约 0.3s）：
+    - 严格两步向下取整羁绊公式；冠位奖励槽 **0 Cost**；**冠位柱子战玛修固定 5★ 圣骑士（16 Cost）**；Extra I（盾/裁/仇/月）与 Extra II（丑/降/伪/兽）官方冠位分组；
+    - 支持 `support_ce_auto` / `support_second_ce_auto` 自动选优、`uncapped_servant_sns` 预览解锁满绊、条件灵基/灵衣特性匹配与展示、按 `atk_max` 规范化全队礼装从左到右展示顺序；
+    - **等价平替统合**：合并「同总羁绊 + 同礼装组合」或「同从者集合（保留最优灵基形态）」的重复解，后处理精确枚举每槽位等价从者（允许外池从者跨槽出现）、等价助战双礼装对（按 ID 与礼装名双重去重）与等价自队礼装替换。
+- **`vision/`（零 `maa`）**：`ocr.py`（Apple Vision 离线中英 OCR）、`card_parser.py`（HSV 色环 + `weak.png`）、`servant_tracker.py`（在场标 + 助战徽章 + 详情页按需采样）、`stage_diff.py`（无 OCR 切面检测）、`support_scanner.py`（290px 安全滑距、BGRA Alpha 掩码满破星标与 10 级技能、冠位 3 礼装、主被动技能切换懒合并）。
+- **`engine/` & `agent/`**：`runner.py`（外循环 + 线程安全 `stop_event` 即时中断 + `request_stop()`；检查 `getattr(tasker, "stopping", False) is True`）、`telemetry.py`（线程安全 SQLite WAL）、`agent/{battle,support,refill}_actions.py`（含 `card_click_delay_sec=0.45s` 防卡顿选卡间隔与漏卡补点兜底、战内自动关技能确认、冠位/普通双开关弹窗）。
+- **`hooks/` & `importers/` & `tasks/`**：`anomaly.py`（全局异常保护，29 实图 0 误报）、`teapot.py`（茶壶/风暴罐图标+态双判与配额归零自动关回）、`guards.py`（满绊/满 9 绊/掉落停机/看门狗）；YAML / FGA / Chaldea Laplace URL 导入器；抽箱/礼物盒/技能升级/每日队列 4 套任务规划器。
+- **`web/`（FastAPI 仅监听本机 `127.0.0.1` / `::1`）**：
+  - `app.py` / `schemas.py` / `coordinator.py` / `presets.py` / `roster_store.py` / `storage.py`。
+  - 关键 API：`/api/presets/*`、`/api/run-settings`、`/api/runs/{start,stop,soft-stop}`、`/api/game/launch`、`/api/catalog/{servants,equips,master-equips,command-codes,multi-form}`（从者支持 `bond_min/bond_max/bond_capped` 与 `bond_desc/bond_asc/bond_next_asc` 排序）、`/api/support/ce-templates/{list,auto-build,crop-upload,capture-crop}`、`/api/roster/{import-chaldea,import-capture,clear,...}`、`/api/optimizer/bond`、`/ws/events`。
+
+## 4. 前端 Web 控制台结构（`web/src/`）
+- **视觉与持久化原则**：仅保留迦勒底**暗色主题**（已删日间模式）；通过 `utils/persist.ts` 自动持久化当前页签、编队状态与羁绊配队参数（切换页签或关闭重开均不丢失）；所有筛选统一采用**点击胶囊式**（含 Extra 8 职阶细分、羁绊等级筛选与 5 项排序含图鉴编号与 `距升级最近`）。
+- **6 个页签（`App.tsx`）**：
+  1. **`编队与执行`（`FormationExecTab.tsx` + 内嵌 `SupportPanel.tsx`）**：
+     - 左侧 4 张独立浮动卡片（紧贴左缘）：① 编队预设（下拉选择 + `+` 空白草稿 + 覆盖当前 + 弱化删除，破坏操作均弹确认框）；② 刷本局数与苹果（金/银/青/铜游戏图标 + `耗尽剩余体力`）；③ 茶壶与风暴罐（默认忽略）；④ 羁绊停机与点击节拍。
+     - 右侧居中限宽主体（低于下限时允许横向滚动不折乱排版），含「全部清除」、普通/冠位战/冠位柱子战切换、6 槽拖拽、冠位 4+4 助战礼装备选（直接位于编队助战槽内）、实时同步的 `SupportPanel`（复选框式多形态从者/宝具选择含自动/手动开关、右栏练度默认主动全 10 被动全 0、顶栏放大的战前核查状态、无 `friends_only`）、以及不随左侧拉长的剧本操作序列区。
+  2. **`剧本工坊`（`PlanStudioTab.tsx`）**：导入 Chaldea/FGA/YAML 并推送至编队页（若目标编队未保存则弹窗确认）。
+  3. **`从者仓库`（`RosterTab.tsx` + `BondDetailModal.tsx`）**：支持 **FGO 抓包文件直传** 与 **Chaldea JSON** 双 Tab 导入（弹窗选合并/覆盖）、点击 `绊X` 弹出 `BondDetailModal` 查看升下级与至 15 绊逐级经验表（含梦火/30 石里程碑）、角落独立危险区「清空仓库」带强保险确认。
+  4. **`羁绊配队`（`BondOptimizerTab.tsx`）**：默认助战 3 号位、Cost 117（附日服 Lv.1–200 最低御主等级）、冠位最高级 4748 下拉推荐、冠位槽双礼装位（奖励 0C）、职阶不符头像警示、助战礼装自动选优与等价平替合并展示（主队 + 槽位从者/助战双礼装/自队礼装平替区）。
+  5. **`小工具`（`ToolsTab.tsx`）**：预留无限池抽取、自动喂从者等低频工具入口 + 一键启动 PlayCover 游戏。
+  6. **`调试与记录`（`DebugLogTab.tsx`）**：纯实时日志、历史会话与异常留证查看。
+- **核心弹窗**：`RunControlModal.tsx`（启动刷本自动弹出独立控制浮窗并遮罩锁定主界面配置）、`ServantPickerModal.tsx`（紧凑无技能展示、分页 + Extra 8 职阶 + 羁绊筛选排序）、`CeTemplateModal.tsx`（输入礼装名自动从 Atlas CN 裁切 720p 模板或截屏/上传框选）、`BondDetailModal.tsx`。
+
+## 5. 实机环境备忘与 Codex 派单配方
+- **PlayCover `-54` 权限修复**：修改 PlayCover 设置重签后，同步 `~/Library/Containers/io.playcover.PlayCover/Applications/com.bilibili.fatego.app/Info.plist` 至 `~/Applications/PlayCover/命运-冠位指定.app/Info.plist`。
+- **不入库目录（`.gitignore`）**：`refs/`（上游参考源码）、`tests/fixtures/`（720p 实采夹具）、`data/`（原始 Atlas JSON 下载缓存）、`user_data/`（个人库）。
+- **Codex 标准派单步骤**：
+  1. 写好 `specs/<ID>.md`（白名单、签名、单测、验收命令）；
+  2. `git worktree add -b codex/<id> <scratch>/wt-<id> main`；
+  3. `/opt/homebrew/bin/codex exec --ephemeral --approve-for-me -m gpt-6-astra -c model_reasoning_effort=medium -C <scratch>/wt-<id> "Read specs/<ID>.md..."`（测试透传 `PYTHONPATH=src <repo>/.venv/bin/pytest ...`）；
+  4. 核对白名单 → 读 `git diff` → 亲跑 `pytest`/`ruff` → 合入 `main` → 清理 worktree 与分支。
+
+## 6. 已知待补与演进项（按需排期）
+- **实机标定项**：6 敌关卡实采截图以精标 `BattleCoords720p.ENEMY_TARGETS_6`；指令纹章识别接入 `CommandCardParser`（IR 与 WebUI 已预留 `command_codes`）；冷启动更新提示弹窗等新增识别页模板可在 `assets/resource/server/cn/` 按需补采并注册 Pipeline 节点。
+- **小工具页扩展**：无限池抽箱 UI、礼物盒领取 UI、自动喂从者/升级技能 UI（后端 `tasks/planners.py` 已有 4 套状态机骨架）。
