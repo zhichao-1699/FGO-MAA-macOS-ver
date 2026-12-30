@@ -183,43 +183,34 @@ export function GuideTab({
                 </li>
                 <li>
                   <strong className="text-[var(--text-primary)]">
-                    「插入内省库」导致应用替身无法打开（-54 报错）：
+                    「插入内省库」导致应用无法打开（-54 报错）：
                   </strong>
-                  开启「插入内省库」重签后，PlayCover 默认注入到启动台 / 应用程序的替身图标可能因{' '}
-                  <code className="text-sky-300">Info.plist</code> 权限失效无法打开。可任选以下简单方式解决：
-                  <ul className="mt-1.5 list-disc space-y-1.5 pl-5">
-                    <li>
-                      <strong className="text-emerald-300">最省心方式：</strong>
-                      直接使用本工具左下角 <strong className="text-[var(--text-primary)]">「启动游戏」</strong>{' '}
-                      按钮（或从 PlayCover 主界面点击启动），会自动绕过损坏替身并一路点进主界面；
-                    </li>
-                    <li>
-                      <strong className="text-[var(--text-primary)]">一键修复替身图标：</strong>
-                      若仍习惯从启动台或访达图标启动，点击下方复制命令并在「终端」中粘贴回车执行一次即可修复：
-                      <div className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-black/35 px-3 py-2">
-                        <code className="min-w-0 flex-1 break-all font-mono text-xs text-sky-300">
-                          {CMD_FIX_ALIAS}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void copyCommand('fix_alias', CMD_FIX_ALIAS)}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25"
-                        >
-                          {copiedKey === 'fix_alias' ? (
-                            <>
-                              <Check className="h-3.5 w-3.5 text-emerald-300" />
-                              已复制
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="h-3.5 w-3.5" />
-                              复制命令
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    </li>
-                  </ul>
+                  开启「插入内省库」重签后，容器内本体 <code className="text-sky-300">Info.plist</code>{' '}
+                  会更新，但 PlayCover 外壳替身的 <code className="text-sky-300">Info.plist</code>{' '}
+                  仍是旧副本，签名校验不一致会导致无法打开。点击下方复制命令并在「终端」中粘贴回车执行一次，同步{' '}
+                  <code className="text-sky-300">Info.plist</code> 即可修复：
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-black/35 px-3 py-2">
+                    <code className="min-w-0 flex-1 break-all font-mono text-xs text-sky-300">
+                      {CMD_FIX_ALIAS}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void copyCommand('fix_alias', CMD_FIX_ALIAS)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25"
+                    >
+                      {copiedKey === 'fix_alias' ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-emerald-300" />
+                          已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          复制命令
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </li>
               </ol>
             </div>
@@ -245,6 +236,9 @@ export function GuideTab({
                 前往 <strong className="text-[var(--text-primary)]">系统设置 → 隐私与安全性 → 录屏与系统录音</strong>
                 ，勾选允许 <strong className="text-amber-300">FGO-MAA</strong>
                 （若通过终端源码启动，则勾选对应终端应用）。开启或重新勾选后需重启一次 App 才会生效；未授权会导致截屏黑屏或报错。
+                <strong className="text-amber-200">
+                  注意：macOS 锁屏或息屏时系统会暂停窗口画面采集，导致无法正常截图，挂机刷本期间请保持亮屏并关闭自动锁屏（可自行调低屏幕亮度）。
+                </strong>
               </p>
 
               <ul className="list-disc space-y-3 pl-5 text-sm leading-relaxed text-[var(--text-secondary)]">

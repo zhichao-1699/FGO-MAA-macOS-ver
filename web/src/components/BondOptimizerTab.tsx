@@ -34,6 +34,7 @@ import { ServantPickerModal } from './ServantPickerModal';
 import { loadPersisted, savePersisted } from '../utils/persist';
 
 const BOND_OPT_STATE_KEY = 'fgo_maa_ui_v1_bond_optimizer';
+const BOND_OPT_RESULTS_VERSION = 2;
 
 interface BondOptPersistedState {
   draftSlots: OptimizerDraftSlot[];
@@ -54,6 +55,7 @@ interface BondOptPersistedState {
   excludeBond9: boolean;
   treat10To14AsCapped: boolean;
   excludedSns: string[];
+  resultsVersion?: number;
   results: BondTeamRecommendation[] | null;
   solvedSnapshot: {
     mode: BattleMode;
@@ -203,15 +205,16 @@ export function BondOptimizerTab({ preset, onApplyTeamToHome, onNotify }: Props)
   const [excludedSns, setExcludedSns] = useState<string[]>(savedState?.excludedSns ?? []);
 
   const [running, setRunning] = useState(false);
+  const hasFreshSavedResults = savedState?.resultsVersion === BOND_OPT_RESULTS_VERSION;
   const [results, setResults] = useState<BondTeamRecommendation[] | null>(
-    savedState?.results ?? null
+    hasFreshSavedResults ? (savedState?.results ?? null) : null
   );
   const [solvedSnapshot, setSolvedSnapshot] = useState<{
     mode: BattleMode;
     supportAuto: boolean;
     supportSecondAuto: boolean;
     allowedClasses: string[];
-  } | null>(savedState?.solvedSnapshot ?? null);
+  } | null>(hasFreshSavedResults ? (savedState?.solvedSnapshot ?? null) : null);
 
   useEffect(() => {
     savePersisted<BondOptPersistedState>(BOND_OPT_STATE_KEY, {
@@ -233,6 +236,7 @@ export function BondOptimizerTab({ preset, onApplyTeamToHome, onNotify }: Props)
       excludeBond9,
       treat10To14AsCapped,
       excludedSns,
+      resultsVersion: BOND_OPT_RESULTS_VERSION,
       results,
       solvedSnapshot,
     });

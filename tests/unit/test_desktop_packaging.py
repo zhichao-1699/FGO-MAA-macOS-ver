@@ -464,6 +464,61 @@ def test_import_auto_endpoint_and_front_back_swap_equivalence(tmp_path: Path):
         }
         assert "b4" not in all_equiv_sns
 
+    # Exact 116/117 + Portrait 5C regression (5★ slot freed 4 Cost -> fits 5C Portrait for +250):
+    svts_portrait = [
+        OwnedServantRecord(
+            sn="s1", name="主手五星", owned=True, cost=16, rarity=5, bond_level=1,
+            traits=("秩序", "善", "女性"),
+        ),
+        OwnedServantRecord(
+            sn="s2", name="四星A", owned=True, cost=12, rarity=4, bond_level=5,
+            traits=("秩序", "善", "女性"),
+        ),
+        OwnedServantRecord(
+            sn="s3", name="四星B", owned=True, cost=12, rarity=4, bond_level=6,
+            traits=("秩序", "善", "女性"),
+        ),
+        OwnedServantRecord(
+            sn="s4", name="四星C", owned=True, cost=12, rarity=4, bond_level=6,
+            traits=("秩序", "善", "女性"),
+        ),
+        OwnedServantRecord(
+            sn="s5", name="四星D", owned=True, cost=12, rarity=4, bond_level=7,
+            traits=("秩序", "善", "女性"),
+        ),
+        OwnedServantRecord(
+            sn="s6", name="五星替补", owned=True, cost=16, rarity=5, bond_level=7,
+            traits=("秩序", "善", "女性"),
+        ),
+    ]
+    ces_portrait = [
+        OwnedBondCe(ce_id="happy_bride", owned=True, mlb=True, count=1),
+        OwnedBondCe(ce_id="inspection_report", owned=True, mlb=True, count=1),
+        OwnedBondCe(ce_id="lunchtime", owned=True, mlb=True, count=1),
+        OwnedBondCe(ce_id="holmes", owned=True, mlb=True, count=1),
+        OwnedBondCe(ce_id="portrait", owned=True, mlb=True, count=1),
+    ]
+    recs_p = optimize_bond_teams(
+        svts_portrait,
+        ces_portrait,
+        BondOptimizerRequest(
+            quest_base_bond=5436,
+            max_cost=117,
+            support_slot=3,
+            slot_assignments={1: "s1"},
+            support_ce_auto=True,
+            enable_frontline_bonus=True,
+            top_k=5,
+        ),
+    )
+    assert len(recs_p) >= 2
+    assert recs_p[0].total_cost == 117
+    rec_with_s6 = next((r for r in recs_p if any(sl.sn == "s6" for sl in r.slots)), None)
+    assert rec_with_s6 is not None
+    s6_slot = next(sl for sl in rec_with_s6.slots if sl.sn == "s6")
+    # Every 4★ (Cost 12) frees 4 Cost and equips Portrait 5C (+250 total bond), so none may appear!
+    assert all(cand.servant_cost >= 16 for cand in s6_slot.equivalent_servants)
+
 
 def test_configurable_user_data_first_launch_and_hot_migration(tmp_path: Path):
     """First-launch storage setup, live non-destructive hot migration, and safe adoption."""
