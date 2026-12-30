@@ -1340,7 +1340,7 @@ export function BondOptimizerTab({ preset, onApplyTeamToHome, onNotify }: Props)
           className="flex w-full items-center justify-between text-xs font-semibold"
         >
           <span>
-            国服真实羁绊加成礼装库（已启用 <strong className="text-sky-300">{ownedCeCount}</strong> /{' '}
+            国服羁绊加成礼装库（已启用 <strong className="text-sky-300">{ownedCeCount}</strong> /{' '}
             {bondCes.length} · 点击勾选个人持有与满破状态）
           </span>
           {showCeDrawer ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
@@ -1691,37 +1691,155 @@ export function BondOptimizerTab({ preset, onApplyTeamToHome, onNotify }: Props)
                       const slotsWithEquiv = rec.slots.filter(
                         (s) => (s.equivalent_servants?.length ?? 0) > 0
                       );
+                      // Merge slots sharing the exact same equivalent candidate list into one row
+                      const mergedServantGroups: {
+                        slots: typeof slotsWithEquiv;
+                        cands: NonNullable<(typeof slotsWithEquiv)[number]['equivalent_servants']>;
+                      }[] = [];
+                      const groupByKey = new Map<string, number>();
+                      for (const slot of slotsWithEquiv) {
+                        const eqs = slot.equivalent_servants ?? [];
+                        const sig = eqs
+                          .map((c) => `${c.sn}:${c.recommended_form || ''}`)
+                          .join('|');
+                        const existingIdx = groupByKey.get(sig);
+                        if (existingIdx !== undefined) {
+                          mergedServantGroups[existingIdx].slots.push(slot);
+                        } else {
+                          groupByKey.set(sig, mergedServantGroups.length);
+                          mergedServantGroups.push({ slots: [slot], cands: eqs });
+                        }
+                      }
+
+                      const universal5PctCeIds = new Set(
+                        bondCes
+                          .filter(
+                            (ce) =>
+                              ce.bonus_percent === 5 &&
+                              ce.bonus_flat === 0 &&
+                              ce.required_traits.length === 0 &&
+                              ce.required_classes.length === 0
+                          )
+                          .map((ce) => ce.id)
+                      );
+
                       const supEquivs = rec.equivalent_support_pairs ?? [];
+                      const fbSwaps = rec.equivalent_front_back_swaps ?? [];
                       const ceSwaps = rec.equivalent_ce_swaps ?? [];
                       if (
-                        slotsWithEquiv.length === 0 &&
                         supEquivs.length === 0 &&
+                        fbSwaps.length === 0 &&
+                        mergedServantGroups.length === 0 &&
                         ceSwaps.length === 0
                       ) {
                         return null;
                       }
                       return (
-                        <div className="mt-3 space-y-2 rounded-lg border border-sky-400/25 bg-slate-950/45 p-2.5 text-[11px]">
-                          <div className="font-semibold text-sky-200">
+                        <div className="mt-3 space-y-2 rounded-xl border border-sky-400/25 bg-slate-950/50 p-3 text-[11px]">
+                          <div className="text-xs font-semibold text-sky-200">
                             等价平替备选（总羁绊完全相同）
                           </div>
 
-                          {slotsWithEquiv.length > 0 && (
-                            <div className="space-y-1">
-                              {slotsWithEquiv.map((slot) => {
-                                const eqs = slot.equivalent_servants ?? [];
-                                return (
-                                  <div
-                                    key={`eq-${slot.party_slot}-${slot.sn}`}
-                                    className="flex flex-wrap items-center gap-1.5"
+                          {/* 1. 助战等价礼装 */}
+                          {supEquivs.length > 0 && (
+                            <div className="grid grid-cols-1 items-center gap-2 rounded-lg border border-emerald-500/20 bg-emerald-950/15 px-3 py-2 md:grid-cols-[minmax(140px,220px)_124px_minmax(0,1fr)] md:gap-x-4">
+                              <div className="flex flex-wrap items-center gap-1 md:justify-end">
+                                <span className="rounded-md border border-emerald-400/45 bg-emerald-500/18 px-2 py-0.5 text-[11px] font-bold text-emerald-100">
+                                  助战：
+                                  {[rec.support_ce_name, rec.support_second_ce_name]
+                                    .filter(Boolean)
+                                    .join(' + ') || '当前组合'}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-center">
+                                <span className="inline-flex items-center whitespace-nowrap rounded-full border border-emerald-400/65 bg-emerald-500/20 px-3 py-0.5 text-[10px] font-black tracking-wide text-emerald-200">
+                                  ⇄ 助战可换
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {supEquivs.map((pair, idx) => (
+                                  <span
+                                    key={`sup-eq-${idx}`}
+                                    className="rounded-md border border-emerald-400/40 bg-emerald-950/45 px-2 py-0.5 text-[11px] font-semibold text-emerald-100"
                                   >
-                                    <span className="shrink-0 rounded bg-sky-500/18 px-1.5 py-0.5 text-[10px] font-bold text-sky-200">
-                                      {slot.is_frontline ? `先发${slot.party_slot}` : `替补${slot.party_slot}`}（{slot.name}）可换
-                                    </span>
-                                    {eqs.map((cand) => (
+                                    {[pair.support_ce_name, pair.support_second_ce_name]
+                                      .filter(Boolean)
+                                      .join(' + ')}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {/* 2. 前后台可互换 */}
+                          {fbSwaps.length > 0 && (
+                            <div className="space-y-1.5">
+                              {fbSwaps.map((fb, idx) => (
+                                <div
+                                  key={`fb-sw-${idx}`}
+                                  className="grid grid-cols-1 items-center gap-2 rounded-lg border border-violet-500/20 bg-violet-950/15 px-3 py-2 md:grid-cols-[minmax(140px,220px)_124px_minmax(0,1fr)] md:gap-x-4"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1 md:justify-end">
+                                    {fb.front_slots.map((ps, i) => (
                                       <span
-                                        key={`${slot.party_slot}-${cand.sn}`}
-                                        className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-1.5 py-0.5 text-[10px] text-[var(--text-primary)]"
+                                        key={`fb-f-${ps}`}
+                                        className="rounded-md border border-cyan-400/45 bg-cyan-500/18 px-2 py-0.5 text-[11px] font-bold text-cyan-100"
+                                      >
+                                        先发{ps} {fb.front_names[i]}
+                                      </span>
+                                    ))}
+                                  </div>
+                                  <div className="flex items-center justify-center">
+                                    <span className="inline-flex items-center whitespace-nowrap rounded-full border border-violet-400/70 bg-violet-500/22 px-2.5 py-0.5 text-[10px] font-black text-violet-200">
+                                      ⇄ 前后台可互换
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {fb.back_slots.map((ps, i) => (
+                                      <span
+                                        key={`fb-b-${ps}`}
+                                        className="rounded-md border border-slate-500/55 bg-slate-800/75 px-2 py-0.5 text-[11px] font-semibold text-slate-100"
+                                      >
+                                        替补{ps} {fb.back_names[i]}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* 3. 等价从者 */}
+                          {mergedServantGroups.length > 0 && (
+                            <div className="space-y-1.5">
+                              {mergedServantGroups.map((grp, gIdx) => (
+                                <div
+                                  key={`eq-grp-${gIdx}`}
+                                  className="grid grid-cols-1 items-center gap-2 rounded-lg border border-sky-500/20 bg-slate-900/55 px-3 py-2 md:grid-cols-[minmax(140px,220px)_124px_minmax(0,1fr)] md:gap-x-4"
+                                >
+                                  <div className="flex flex-wrap items-center gap-1 md:justify-end">
+                                    {grp.slots.map((slot) => (
+                                      <span
+                                        key={`eq-src-${slot.party_slot}-${slot.sn}`}
+                                        className="shrink-0 rounded-md border border-sky-400/45 bg-sky-500/20 px-2 py-0.5 text-[11px] font-bold text-sky-100"
+                                      >
+                                        {slot.is_frontline
+                                          ? `先发${slot.party_slot}`
+                                          : `替补${slot.party_slot}`}{' '}
+                                        {slot.name}
+                                      </span>
+                                    ))}
+                                  </div>
+                                  <div className="flex items-center justify-center">
+                                    <span className="inline-flex items-center whitespace-nowrap rounded-full border border-amber-400/70 bg-amber-400/20 px-3 py-0.5 text-[10px] font-black tracking-wide text-amber-200">
+                                      ⇄ 可换
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {grp.cands.map((cand) => (
+                                      <span
+                                        key={`eq-cand-${gIdx}-${cand.sn}`}
+                                        className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
                                       >
                                         <span className="font-semibold">{cand.name}</span>
                                         <span className="text-sky-300">
@@ -1740,54 +1858,63 @@ export function BondOptimizerTab({ preset, onApplyTeamToHome, onNotify }: Props)
                                       </span>
                                     ))}
                                   </div>
-                                );
-                              })}
-                            </div>
-                          )}
-
-                          {supEquivs.length > 0 && (
-                            <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-hairline)]/50 pt-1.5">
-                              <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
-                                助战等价礼装
-                              </span>
-                              {supEquivs.map((pair, idx) => (
-                                <span
-                                  key={`sup-eq-${idx}`}
-                                  className="rounded border border-emerald-400/40 bg-emerald-950/40 px-2 py-0.5 text-[10px] font-semibold text-emerald-100"
-                                >
-                                  {[pair.support_ce_name, pair.support_second_ce_name]
-                                    .filter(Boolean)
-                                    .join(' + ')}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-
-                          {ceSwaps.length > 0 && (
-                            <div className="space-y-1 border-t border-[var(--border-hairline)]/50 pt-1.5">
-                              {ceSwaps.map((sw, idx) => (
-                                <div
-                                  key={`ce-sw-${idx}`}
-                                  className="flex flex-wrap items-center gap-1.5"
-                                >
-                                  <span className="shrink-0 rounded bg-amber-500/18 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
-                                    自出礼装平替
-                                  </span>
-                                  <span className="text-[10px] text-[var(--text-secondary)]">
-                                    {sw.target_ce_names.join(' / ')}
-                                  </span>
-                                  <span className="text-[10px] text-amber-300">⇄</span>
-                                  {sw.alternative_ces.map((alt) => (
-                                    <span
-                                      key={alt.ce_id}
-                                      className="rounded border border-amber-400/35 bg-amber-950/30 px-1.5 py-0.5 text-[10px] text-amber-100"
-                                    >
-                                      {alt.name}
-                                      {alt.atk_max > 0 ? ` (ATK ${alt.atk_max})` : ''}
-                                    </span>
-                                  ))}
                                 </div>
                               ))}
+                            </div>
+                          )}
+
+                          {/* 4. 自出礼装平替（通用 5% 加成合并为“其余5%羁绊加成礼装”） */}
+                          {ceSwaps.length > 0 && (
+                            <div className="space-y-1.5">
+                              {ceSwaps.map((sw, idx) => {
+                                const nonFiveAlts = sw.alternative_ces.filter(
+                                  (a) => !universal5PctCeIds.has(a.ce_id)
+                                );
+                                const fiveAlts = sw.alternative_ces.filter((a) =>
+                                  universal5PctCeIds.has(a.ce_id)
+                                );
+                                return (
+                                  <div
+                                    key={`ce-sw-${idx}`}
+                                    className="grid grid-cols-1 items-center gap-2 rounded-lg border border-amber-500/20 bg-amber-950/15 px-3 py-2 md:grid-cols-[minmax(140px,220px)_124px_minmax(0,1fr)] md:gap-x-4"
+                                  >
+                                    <div className="flex flex-wrap items-center gap-1 md:justify-end">
+                                      {sw.target_ce_names.map((nm) => (
+                                        <span
+                                          key={`ce-src-${nm}`}
+                                          className="rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-bold text-amber-100"
+                                        >
+                                          {nm}
+                                        </span>
+                                      ))}
+                                    </div>
+                                    <div className="flex items-center justify-center">
+                                      <span className="inline-flex items-center whitespace-nowrap rounded-full border border-amber-400/70 bg-amber-400/20 px-3 py-0.5 text-[10px] font-black tracking-wide text-amber-200">
+                                        ⇄ 礼装可换
+                                      </span>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {nonFiveAlts.map((alt) => (
+                                        <span
+                                          key={alt.ce_id}
+                                          className="rounded-md border border-amber-400/35 bg-amber-950/35 px-2 py-0.5 text-[11px] text-amber-100"
+                                        >
+                                          {alt.name}
+                                          {alt.atk_max > 0 ? ` (ATK ${alt.atk_max})` : ''}
+                                        </span>
+                                      ))}
+                                      {fiveAlts.length > 0 && (
+                                        <span
+                                          title={`包含：${fiveAlts.map((a) => a.name).join('、')}`}
+                                          className="rounded-md border border-amber-400/45 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-100"
+                                        >
+                                          其余 5% 羁绊加成礼装
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
                         </div>

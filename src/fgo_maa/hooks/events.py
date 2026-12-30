@@ -15,6 +15,7 @@ class HookEventType(StrEnum):
     WAVE_CHANGED = "wave_changed"
     TURN_STARTED = "turn_started"
     TURN_COMPLETED = "turn_completed"
+    BOND_OBSERVED = "bond_observed"
     DROPS_OBSERVED = "drops_observed"
     RUN_COMPLETED = "run_completed"
     SESSION_END = "session_end"

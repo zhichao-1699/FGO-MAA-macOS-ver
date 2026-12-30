@@ -81,6 +81,7 @@ export interface RunSettings {
   jitter_px: number;
   jitter_sec: number;
   no_speedup_tap: boolean;
+  playtools_port?: number | null;
 }
 
 export interface TeamSlotConfig {
@@ -180,6 +181,8 @@ export interface PresetConfig {
 export interface StorageInfo {
   framework_root: string;
   master_db_dir: string;
+  bundled_master_db_dir?: string;
+  master_cache_dir?: string;
   master_db_ready: boolean;
   master_meta: {
     schema_version?: number;
@@ -188,6 +191,7 @@ export interface StorageInfo {
     servant_count?: number;
     master_equip_count?: number;
     command_code_count?: number;
+    equip_count?: number;
     multi_form_profile_count?: number;
     multi_form_summary?: {
       distinct_kit_by_name?: number;
@@ -196,6 +200,10 @@ export interface StorageInfo {
     };
   };
   user_data_dir: string;
+  default_user_data_dir?: string;
+  storage_configured?: boolean;
+  needs_storage_setup?: boolean;
+  has_existing_default_data?: boolean;
   files: {
     roster_db: string;
     presets_json: string;
@@ -204,6 +212,22 @@ export interface StorageInfo {
     log_dir: string;
   };
   migrated_legacy_files: string[];
+}
+
+export interface StoragePickFolderResponse {
+  cancelled: boolean;
+  path: string;
+  resolved_user_data_dir: string;
+}
+
+export interface StorageMigrateResponse {
+  migrated: boolean;
+  adopted_existing?: boolean;
+  source_dir: string;
+  target_dir: string;
+  copied_files: number;
+  backup_dir?: string;
+  storage: StorageInfo;
 }
 
 export interface RunStateSnapshot {
@@ -452,6 +476,13 @@ export interface EquivalentSupportPair {
   support_second_ce_name: string;
 }
 
+export interface FrontBackSwapGroup {
+  front_slots: number[];
+  front_names: string[];
+  back_slots: number[];
+  back_names: string[];
+}
+
 export interface BondTeamSlotResult {
   slot: number;
   party_slot: number;
@@ -500,6 +531,7 @@ export interface BondTeamRecommendation {
   notes: string[];
   equivalent_support_pairs?: EquivalentSupportPair[];
   equivalent_ce_swaps?: EquivalentCeSwap[];
+  equivalent_front_back_swaps?: FrontBackSwapGroup[];
   merged_variant_count?: number;
 }
 
@@ -672,6 +704,7 @@ export function createDefaultRunSettings(): RunSettings {
     jitter_px: 0,
     jitter_sec: 0,
     no_speedup_tap: false,
+    playtools_port: null,
   };
 }
 
@@ -703,6 +736,12 @@ export function normalizeRunSettings(raw: Partial<RunSettings> | null | undefine
       max_scrolls: rawRefill.max_scrolls ?? 2,
     },
     ignore_bond_slots: Array.isArray(raw.ignore_bond_slots) ? raw.ignore_bond_slots : [],
+    playtools_port:
+      typeof raw.playtools_port === 'number' &&
+      raw.playtools_port >= 1 &&
+      raw.playtools_port <= 65535
+        ? Math.trunc(raw.playtools_port)
+        : null,
   };
 }
 

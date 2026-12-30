@@ -4,6 +4,7 @@ import asyncio
 import base64
 import ctypes
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -53,6 +54,7 @@ from fgo_maa.domain.roster import (
     OwnedServantRecord,
     compute_bond_to_next,
     default_servant_cost,
+    find_unknown_capture_servant_ids,
     parse_chaldea_bond_ces_json,
     parse_chaldea_roster_json,
     parse_fgo_capture_response,
@@ -82,6 +84,7 @@ from fgo_maa.web.coordinator import (
 from fgo_maa.web.presets import PresetStore, RunSettingsStore
 from fgo_maa.web.roster_store import (
     RosterStore,
+    fetch_atlas_cn_servants,
     parse_atlas_command_codes,
     parse_atlas_mystic_codes,
     parse_atlas_nice_servants,
@@ -104,9 +107,16 @@ from fgo_maa.web.schemas import (
 )
 from fgo_maa.web.storage import (
     build_master_database,
+    default_storage_config_path,
     load_master_multi_form_profiles,
     migrate_legacy_user_data,
+    migrate_user_data_directory,
+    normalize_target_user_data_dir,
+    read_user_storage_config,
+    resolve_active_master_db_dir,
+    resolve_default_user_data_dir,
     resolve_storage_layout,
+    write_user_storage_config,
 )
 
 
@@ -137,6 +147,13 @@ class CeTemplateAutoFetchRequest(BaseModel):
     name: str = Field(min_length=1, max_length=60)
     atlas_id: int | None = Field(default=None, ge=1)
     save_name: str = Field(default="", max_length=40)
+
+
+class StorageMigrateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    mode: Literal["default", "custom"] = "custom"
+    target_dir: str = Field(default="", max_length=1024)
+    strategy: Literal["auto", "migrate", "switch_only"] = "auto"
 
 
 # Common CN FGO CE nicknames mapped to official CN CE names for auto-template search.
@@ -294,15 +311,16 @@ def _detect_ce_boxes_on_frame(frame_bgr: np.ndarray, support_dir: Path) -> list[
     return boxes
 
 
-def _probe() -> dict[str, Any]:
+def _probe(custom_port: int | None = None) -> dict[str, Any]:
     result = {"connected": False, "window_title": "", "playtools_address": "", "error": ""}
     try:
         window = select_fgo_window(discover_playcover_windows())
         if window:
+            addr = f"localhost:{custom_port}" if custom_port else (window.playtools_address or "")
             result.update(
                 connected=True,
                 window_title=window.window_title,
-                playtools_address=window.playtools_address or "",
+                playtools_address=addr,
             )
     except Exception as exc:
         result["error"] = str(exc)
@@ -349,6 +367,7 @@ def create_app(
     *,
     master_db_dir: Path | None = None,
     user_data_dir: Path | None = None,
+    storage_config_path: Path | None = None,
     telemetry_db: Path | None = None,
     presets_path: Path | None = None,
     run_settings_path: Path | None = None,
@@ -363,10 +382,28 @@ def create_app(
     on_auto_shutdown: Callable[[], None] | None = None,
 ) -> FastAPI:
     root = (project_root or Path(".")).resolve()
+    use_default_cfg = (
+        storage_config_path is None
+        and user_data_dir is None
+        and str(roster_db) != ":memory:"
+        and (
+            getattr(sys, "frozen", False)
+            or (
+                root.name == "source"
+                and ((root.parent / "user_data").is_dir() or (root.parent / "AGENTS.md").is_file())
+            )
+        )
+    )
+    active_storage_cfg_path: Path | None = (
+        storage_config_path
+        if storage_config_path is not None
+        else (default_storage_config_path() if use_default_cfg else None)
+    )
     layout = resolve_storage_layout(
         root,
         master_db_dir=master_db_dir,
         user_data_dir=user_data_dir,
+        storage_config_path=active_storage_cfg_path,
         roster_db=roster_db,
         presets_path=presets_path,
         run_settings_path=run_settings_path,
@@ -384,20 +421,27 @@ def create_app(
             static_dir = Path(__file__).resolve().parent / "static"
 
     # Load offline Master DB first (shareable, zero-network);
+    # prefer writable user_data/master_cache when newer than bundled database/master;
     # fallback to legacy refs/BBC + data/atlas_cn.
-    master_svts_file = layout.master_db_dir / "servants.json"
-    master_mcs_file = layout.master_db_dir / "master_equips.json"
-    master_ccs_file = layout.master_db_dir / "command_codes.json"
-    master_eqs_file = layout.master_db_dir / "equips.json"
-    master_meta_file = layout.master_db_dir / "meta.json"
     bbc_svt_file = root / "refs/BBC/BBchannel/servant_info_CH.json"
     bbc_mc_file = root / "refs/BBC/BBchannel/master_info.json"
 
+    def _active_master_dir() -> Path:
+        return resolve_active_master_db_dir(layout)
+
+    def _resolve_master_file(filename: str) -> Path:
+        active_file = _active_master_dir() / filename
+        if active_file.is_file():
+            return active_file
+        return layout.master_db_dir / filename
+
     def _load_catalog() -> GameDataCatalog:
-        if master_svts_file.is_file():
+        svts_file = _resolve_master_file("servants.json")
+        mcs_file = _resolve_master_file("master_equips.json")
+        if svts_file.is_file():
             return GameDataCatalog.from_master_db_files(
-                master_svts_file,
-                master_mcs_file if master_mcs_file.is_file() else None,
+                svts_file,
+                mcs_file if mcs_file.is_file() else None,
             )
         return GameDataCatalog.from_bbchannel_files(
             bbc_svt_file if bbc_svt_file.is_file() else None,
@@ -426,12 +470,21 @@ def create_app(
         nonlocal atlas_master_equips, atlas_command_codes, master_equips_catalog
         nonlocal multi_form_profiles, master_meta
 
+        active_dir = _active_master_dir()
+        master_svts_file = _resolve_master_file("servants.json")
+        master_mcs_file = _resolve_master_file("master_equips.json")
+        master_ccs_file = _resolve_master_file("command_codes.json")
+        master_eqs_file = _resolve_master_file("equips.json")
+        master_meta_file = _resolve_master_file("meta.json")
+
         if reload_catalog:
             catalog = _load_catalog()
             app.state.catalog = catalog
             coordinator.update_catalog(catalog)
 
-        multi_form_profiles = load_master_multi_form_profiles(layout.master_db_dir)
+        multi_form_profiles = load_master_multi_form_profiles(active_dir)
+        if not multi_form_profiles and active_dir != layout.master_db_dir:
+            multi_form_profiles = load_master_multi_form_profiles(layout.master_db_dir)
         if master_meta_file.is_file():
             try:
                 master_meta = json.loads(master_meta_file.read_text(encoding="utf-8"))
@@ -449,7 +502,7 @@ def create_app(
                     }
                     # Bind public master metadata purely in memory so user_data/roster.db
                     # stays strictly personal-specific with zero duplicated public rows.
-                    if atlas_fetcher is None:
+                    if atlas_fetcher is None or reload_catalog:
                         roster_store.set_master_metadata(parsed)
             except Exception:
                 pass
@@ -638,14 +691,30 @@ def create_app(
     def health():
         return {"status": "ok", "version": "0.1.0"}
 
-    @app.get("/api/system/storage")
-    def system_storage():
+    def _build_storage_info() -> dict[str, Any]:
+        active_master = _active_master_dir()
+        default_ud = resolve_default_user_data_dir(root).resolve()
+        cfg = (
+            read_user_storage_config(active_storage_cfg_path)
+            if active_storage_cfg_path is not None
+            else {}
+        )
+        configured = bool(cfg.get("configured")) if active_storage_cfg_path is not None else True
+        has_default_data = (default_ud / "roster.db").is_file() or (
+            default_ud / "presets.json"
+        ).is_file()
         return {
             "framework_root": str(layout.framework_root),
-            "master_db_dir": str(layout.master_db_dir),
-            "master_db_ready": master_svts_file.is_file(),
+            "master_db_dir": str(active_master),
+            "bundled_master_db_dir": str(layout.master_db_dir),
+            "master_cache_dir": str(layout.master_cache_dir),
+            "master_db_ready": _resolve_master_file("servants.json").is_file(),
             "master_meta": master_meta,
             "user_data_dir": str(layout.user_data_dir),
+            "default_user_data_dir": str(default_ud),
+            "storage_configured": configured,
+            "needs_storage_setup": (active_storage_cfg_path is not None and not configured),
+            "has_existing_default_data": has_default_data,
             "files": {
                 "roster_db": str(actual_roster_db),
                 "presets_json": str(layout.presets_path),
@@ -656,10 +725,132 @@ def create_app(
             "migrated_legacy_files": migrated_files,
         }
 
+    @app.get("/api/system/storage")
+    def system_storage():
+        return _build_storage_info()
+
+    @app.post("/api/system/storage/pick-folder")
+    def pick_storage_folder():
+        if sys.platform != "darwin":
+            raise HTTPException(400, "当前仅支持在 macOS 上调起原生文件夹选择器")
+        script = (
+            'try\n'
+            '  POSIX path of (choose folder with prompt "选择 FGO-MAA 个人数据存放文件夹")\n'
+            'on error number -128\n'
+            '  return "__CANCELLED__"\n'
+            'end try'
+        )
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+        except Exception as exc:
+            raise HTTPException(500, f"调起访达选择器失败：{exc}") from exc
+        out = (proc.stdout or "").strip()
+        if proc.returncode != 0 or out == "__CANCELLED__" or not out:
+            return {"cancelled": True, "path": "", "resolved_user_data_dir": ""}
+        chosen = Path(out).expanduser().resolve()
+        resolved = normalize_target_user_data_dir(chosen)
+        return {
+            "cancelled": False,
+            "path": str(chosen),
+            "resolved_user_data_dir": str(resolved),
+        }
+
+    @app.post("/api/system/storage/migrate")
+    def migrate_storage(req: StorageMigrateRequest):
+        nonlocal layout, presets, run_settings_store, roster_store, actual_roster_db, anomaly_dirs
+        if coordinator.get_state().state != "idle":
+            raise HTTPException(409, "自动刷本运行中，请先停机后再更改或迁移个人数据目录")
+        if str(actual_roster_db) == ":memory:":
+            raise HTTPException(400, "内存测试模式不支持迁移个人数据目录")
+
+        default_ud = resolve_default_user_data_dir(root).resolve()
+        if req.mode == "default":
+            target_dir = default_ud
+        else:
+            raw_target = req.target_dir.strip()
+            if not raw_target:
+                raise HTTPException(400, "请先选择或填写目标文件夹路径")
+            target_dir = normalize_target_user_data_dir(raw_target)
+
+        old_dir = layout.user_data_dir.resolve()
+        forbidden = [layout.master_db_dir]
+        if layout.framework_root.resolve() != default_ud.parent.resolve():
+            forbidden.append(layout.framework_root)
+        # Close SQLite cleanly before WAL-consistent backup copy, then rebind immediately.
+        roster_store.close()
+        try:
+            mig_res = migrate_user_data_directory(
+                old_dir,
+                target_dir,
+                forbidden_roots=forbidden,
+                strategy=req.strategy,
+            )
+            new_layout = resolve_storage_layout(
+                root,
+                master_db_dir=layout.master_db_dir,
+                user_data_dir=target_dir,
+            )
+            new_layout.user_data_dir.mkdir(parents=True, exist_ok=True)
+            new_layout.log_dir.mkdir(parents=True, exist_ok=True)
+            if active_storage_cfg_path is not None:
+                write_user_storage_config(
+                    new_layout.user_data_dir,
+                    config_path=active_storage_cfg_path,
+                )
+            layout = new_layout
+            actual_roster_db = layout.roster_db
+            roster_store = RosterStore(actual_roster_db)
+            presets = PresetStore(layout.presets_path)
+            run_settings_store = RunSettingsStore(layout.run_settings_path)
+            anomaly_dirs = [layout.log_dir / "anomalies"]
+            coordinator.update_storage_paths(
+                telemetry_db=layout.telemetry_db,
+                log_dir=layout.log_dir,
+                support_templates_dir=layout.user_data_dir / "support_templates",
+                roster_store=roster_store,
+            )
+            app.state.storage = layout
+            app.state.roster = roster_store
+            app.state.presets = presets
+            app.state.run_settings = run_settings_store
+            _hydrate_master_and_atlas(reload_catalog=True)
+        except ValueError as exc:
+            roster_store = RosterStore(actual_roster_db)
+            coordinator.update_storage_paths(
+                telemetry_db=layout.telemetry_db,
+                log_dir=layout.log_dir,
+                support_templates_dir=layout.user_data_dir / "support_templates",
+                roster_store=roster_store,
+            )
+            _hydrate_master_and_atlas(reload_catalog=False)
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            roster_store = RosterStore(actual_roster_db)
+            coordinator.update_storage_paths(
+                telemetry_db=layout.telemetry_db,
+                log_dir=layout.log_dir,
+                support_templates_dir=layout.user_data_dir / "support_templates",
+                roster_store=roster_store,
+            )
+            _hydrate_master_and_atlas(reload_catalog=False)
+            raise HTTPException(500, f"迁移个人数据失败：{exc}") from exc
+
+        return {
+            **mig_res,
+            "storage": _build_storage_info(),
+        }
+
     @app.get("/api/status")
     def status():
         try:
-            device = (probe_fn or _probe)()
+            custom_port = run_settings_store.get().playtools_port
+            device = probe_fn() if probe_fn is not None else _probe(custom_port)
         except Exception as exc:
             device = {
                 "connected": False,
@@ -1071,7 +1262,9 @@ def create_app(
     def capture_support_for_ce():
         _ensure_macos_display_init()
         try:
-            ctrl, _ = connect_live_controller(mode=ControllerMode.HYBRID)
+            custom_port = run_settings_store.get().playtools_port
+            addr = f"localhost:{custom_port}" if custom_port else None
+            ctrl, _ = connect_live_controller(mode=ControllerMode.HYBRID, playtools_address=addr)
             if not ctrl.post_screencap().wait().succeeded or ctrl.cached_image is None:
                 raise RuntimeError("截取游戏画面失败")
             frame = ctrl.cached_image
@@ -1316,10 +1509,11 @@ def create_app(
         def _launch_worker() -> None:
             try:
                 _ensure_macos_display_init()
+                custom_port = run_settings_store.get().playtools_port
                 target = select_fgo_window(discover_playcover_windows())
                 if launch_stop_event.is_set() or coordinator.get_state().state != "idle":
                     raise RuntimeError("启动流程已取消")
-                if target is None or not target.playtools_address:
+                if target is None or (not target.playtools_address and not custom_port):
                     if not launch_playcover_app("com.bilibili.fatego"):
                         raise RuntimeError("拉起 PlayCover FGO 失败，请确认已安装国服 FGO")
                     with launch_lock:
@@ -1330,7 +1524,12 @@ def create_app(
                     target = wait_for_fgo_window(timeout_sec=45.0, poll_interval_sec=1.5)
                 if launch_stop_event.is_set() or coordinator.get_state().state != "idle":
                     raise RuntimeError("启动流程已取消")
-                if target is None or not target.playtools_address:
+                resolved_addr = (
+                    f"localhost:{custom_port}"
+                    if custom_port
+                    else (target.playtools_address if target else None)
+                )
+                if target is None or not resolved_addr:
                     raise RuntimeError("未检测到 PlayCover FGO 窗口或 PlayTools 地址")
 
                 if launch_stop_event.wait(1.5):
@@ -1343,7 +1542,7 @@ def create_app(
                 ctrl, _ = connect_live_controller(
                     mode=ControllerMode.HYBRID,
                     window_id=target.window_id,
-                    playtools_address=target.playtools_address,
+                    playtools_address=resolved_addr,
                     uuid=target.bundle_id,
                 )
 
@@ -1487,6 +1686,7 @@ def create_app(
 
         try:
             parsed_svts, parsed_ces = parse_fgo_capture_response(capture_input, catalog=catalog)
+            unknown_sns = find_unknown_capture_servant_ids(capture_input, catalog=catalog)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -1503,6 +1703,129 @@ def create_app(
             "grand_count": sum(1 for item in parsed_svts if item.is_grand),
             "bond_points_count": sum(1 for item in parsed_svts if item.bond_points > 0),
             "bond_ces_imported": bond_ces_imported,
+            "skipped_unknown_count": len(unknown_sns),
+            "skipped_unknown_sns": unknown_sns[:20],
+            "purged_legacy": purged,
+            "cleared_previous": cleared,
+            "mode": effective_mode,
+        }
+
+    @app.post("/api/roster/import-auto")
+    async def import_auto_roster(
+        request: FastAPIRequest,
+        mode: Literal["merge", "overwrite"] = Query(default="merge"),
+    ):
+        """Auto-detect FGO toplogin capture (Base64/URL/JSON) vs Chaldea JSON and import."""
+        raw_body = await request.body()
+        if not raw_body or not raw_body.strip():
+            raise HTTPException(400, "导入内容为空")
+
+        effective_mode = mode
+        payload_bytes = raw_body
+        parsed_json: Any = None
+        stripped = raw_body.strip()
+        if stripped.startswith((b"{", b"[")):
+            try:
+                parsed_json = json.loads(stripped.decode("utf-8"))
+            except Exception:
+                parsed_json = None
+
+        if (
+            isinstance(parsed_json, dict)
+            and "content" in parsed_json
+            and "cache" not in parsed_json
+            and "servants" not in parsed_json
+            and "users" not in parsed_json
+        ):
+            req_mode = parsed_json.get("mode")
+            if req_mode in ("merge", "overwrite"):
+                effective_mode = req_mode
+            inner = parsed_json["content"]
+            if isinstance(inner, (dict, list)):
+                parsed_json = inner
+                payload_bytes = json.dumps(inner, ensure_ascii=False).encode("utf-8")
+            else:
+                payload_bytes = str(inner).encode("utf-8")
+                parsed_json = None
+                try:
+                    if str(inner).strip().startswith(("{", "[")):
+                        parsed_json = json.loads(str(inner))
+                except Exception:
+                    parsed_json = None
+
+        is_chaldea_json = False
+        if isinstance(parsed_json, list):
+            is_chaldea_json = True
+        elif isinstance(parsed_json, dict):
+            has_capture_keys = (
+                isinstance(parsed_json.get("cache"), dict)
+                or "userSvtCollection" in parsed_json
+                or "userSvt" in parsed_json
+            )
+            has_chaldea_keys = any(
+                k in parsed_json for k in ("servants", "users", "user", "data")
+            )
+            if has_chaldea_keys and not has_capture_keys:
+                is_chaldea_json = True
+
+        if is_chaldea_json:
+            try:
+                parsed_svts = parse_chaldea_roster_json(parsed_json, catalog=catalog)
+            except ValueError as exc:
+                raise HTTPException(400, f"Chaldea 数据解析失败：{exc}") from exc
+            parsed_ces: list[OwnedBondCe] = []
+            if isinstance(parsed_json, dict):
+                cno_by_atlas_id = {
+                    int(e["id"]): int(e["collection_no"])
+                    for e in master_equips_catalog
+                    if e.get("id") and e.get("collection_no")
+                }
+                parsed_ces = parse_chaldea_bond_ces_json(parsed_json, cno_by_atlas_id)
+            cleared, purged, count = roster_store.replace_servants_atomic(
+                parsed_svts,
+                clear_existing=(effective_mode == "overwrite"),
+                catalog=catalog,
+                bond_ces=parsed_ces or None,
+            )
+            return {
+                "detected_format": "chaldea",
+                "imported": count,
+                "owned_count": sum(1 for item in parsed_svts if item.owned),
+                "grand_count": sum(1 for item in parsed_svts if item.is_grand),
+                "bond_points_count": sum(1 for item in parsed_svts if item.bond_points > 0),
+                "bond_ces_imported": sum(1 for ce in parsed_ces if ce.owned),
+                "skipped_unknown_count": 0,
+                "skipped_unknown_sns": [],
+                "purged_legacy": purged,
+                "cleared_previous": cleared,
+                "mode": effective_mode,
+            }
+
+        capture_input: Any = parsed_json if isinstance(parsed_json, dict) else payload_bytes
+        try:
+            parsed_svts, parsed_ces = parse_fgo_capture_response(capture_input, catalog=catalog)
+            unknown_sns = find_unknown_capture_servant_ids(capture_input, catalog=catalog)
+        except ValueError as exc:
+            raise HTTPException(
+                400,
+                f"无法识别为 FGO 抓包响应或 Chaldea JSON：{exc}",
+            ) from exc
+
+        cleared, purged, count = roster_store.replace_servants_atomic(
+            parsed_svts,
+            clear_existing=(effective_mode == "overwrite"),
+            catalog=catalog,
+            bond_ces=parsed_ces or None,
+        )
+        return {
+            "detected_format": "fgo_capture",
+            "imported": count,
+            "owned_count": sum(1 for item in parsed_svts if item.owned),
+            "grand_count": sum(1 for item in parsed_svts if item.is_grand),
+            "bond_points_count": sum(1 for item in parsed_svts if item.bond_points > 0),
+            "bond_ces_imported": sum(1 for ce in parsed_ces if ce.owned),
+            "skipped_unknown_count": len(unknown_sns),
+            "skipped_unknown_sns": unknown_sns[:20],
             "purged_legacy": purged,
             "cleared_previous": cleared,
             "mode": effective_mode,
@@ -1563,6 +1886,7 @@ def create_app(
                 ".app" in layout.master_db_dir.parts
                 or any(p.endswith(".app") for p in layout.master_db_dir.parts)
             )
+            raw_servants = fetch_atlas_cn_servants(fetcher=atlas_fetcher)
             cache_target = (
                 (atlas_dir / "nice_servant.json")
                 if (atlas_fetcher is None and not is_frozen_bundle)
@@ -1571,18 +1895,45 @@ def create_app(
             res = sync_atlas_cn_metadata(
                 roster_store,
                 cache_path=cache_target,
-                fetcher=atlas_fetcher,
+                fetcher=lambda _url: raw_servants,
                 persist_to_personal_db=False,
             )
-            if atlas_fetcher is None and not is_frozen_bundle:
-                build_master_database(
-                    atlas_dir=atlas_dir,
-                    output_dir=layout.master_db_dir,
-                    bbc_servant_path=bbc_svt_file if bbc_svt_file.is_file() else None,
-                    bbc_master_path=bbc_mc_file if bbc_mc_file.is_file() else None,
-                )
-                _hydrate_master_and_atlas(reload_catalog=True)
-            return res
+            # In frozen `.app` (read-only code-signed bundle) or test-mocked runs,
+            # persist compiled Master DB into writable `user_data/master_cache/`
+            # seeded from bundled `master_db_dir`, then immediately reload `catalog`
+            # so newly released CN servants are visible & importable right away and
+            # survive app restarts.
+            target_master_dir = (
+                layout.master_cache_dir
+                if (is_frozen_bundle or atlas_fetcher is not None)
+                else layout.master_db_dir
+            )
+            seed_dir = (
+                layout.master_db_dir
+                if target_master_dir != layout.master_db_dir
+                else None
+            )
+            meta = build_master_database(
+                atlas_dir=(atlas_dir if atlas_fetcher is None and not is_frozen_bundle else None),
+                output_dir=target_master_dir,
+                raw_servants=raw_servants,
+                seed_master_dir=seed_dir,
+                bbc_servant_path=(
+                    bbc_svt_file
+                    if (atlas_fetcher is None and bbc_svt_file.is_file())
+                    else None
+                ),
+                bbc_master_path=(
+                    bbc_mc_file
+                    if (atlas_fetcher is None and bbc_mc_file.is_file())
+                    else None
+                ),
+            )
+            _hydrate_master_and_atlas(reload_catalog=True)
+            return {
+                **res,
+                "total_servants": int(meta.get("servant_count") or len(catalog.servants)),
+            }
         except Exception as exc:
             raise HTTPException(502, f"Atlas CN sync failed: {exc}") from exc
 
@@ -1744,6 +2095,9 @@ def create_app(
         def spa(path: str):
             if path.split("/", 1)[0] in {"api", "ws"}:
                 raise HTTPException(404, "Not found")
-            return FileResponse(static_dir / "index.html")
+            return FileResponse(
+                static_dir / "index.html",
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
 
     return app

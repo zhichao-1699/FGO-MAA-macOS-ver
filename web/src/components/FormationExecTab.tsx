@@ -1360,23 +1360,39 @@ export function FormationExecTab({
             </label>
 
             <div>
-              <div className="mb-1.5 text-[13px] font-bold text-[var(--text-primary)]">
-                自动补充苹果
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-[13px] font-bold text-[var(--text-primary)]">
+                  自动补充苹果
+                </span>
+                {activeApples.length > 1 && (
+                  <span
+                    title="每次补体力都会按编号顺序双向循环检索，中途关卡/任务掉落新苹果会自动回用"
+                    className="text-[10px] text-[var(--text-muted)]"
+                  >
+                    按序循环顺延
+                  </span>
+                )}
               </div>
               <div className="grid grid-cols-4 gap-1.5">
                 {APPLES.map((a) => {
-                  const active = activeApples.includes(a.value);
+                  const orderIdx = activeApples.indexOf(a.value);
+                  const active = orderIdx >= 0;
                   return (
                     <button
                       key={a.value}
                       type="button"
                       onClick={() => toggleApple(a.value)}
-                      className={`flex flex-col items-center gap-1 rounded-lg border px-1 py-1.5 text-xs font-semibold transition ${
+                      className={`relative flex flex-col items-center gap-1 rounded-lg border px-1 py-1.5 text-xs font-semibold transition ${
                         active
                           ? a.color
                           : 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 text-[var(--text-muted)] opacity-60 hover:opacity-100'
                       }`}
                     >
+                      {active && activeApples.length > 1 && (
+                        <span className="absolute top-0.5 right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-slate-950/80 text-[9px] font-black text-amber-300">
+                          {orderIdx + 1}
+                        </span>
+                      )}
                       <img
                         src={a.icon}
                         alt={a.label}

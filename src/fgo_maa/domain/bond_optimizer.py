@@ -142,6 +142,15 @@ class EquivalentSupportPair(BaseModel, frozen=True):
     support_second_ce_name: str = ""
 
 
+class FrontBackSwapGroup(BaseModel, frozen=True):
+    """Frontline and backline servants whose slots can be swapped with identical total bond."""
+
+    front_slots: tuple[int, ...]
+    front_names: tuple[str, ...]
+    back_slots: tuple[int, ...]
+    back_names: tuple[str, ...]
+
+
 class BondTeamSlotResult(BaseModel, frozen=True):
     slot: int = Field(ge=1, le=5)
     party_slot: int = Field(default=1, ge=1, le=6)
@@ -192,6 +201,7 @@ class BondTeamRecommendation(BaseModel, frozen=True):
     notes: tuple[str, ...] = ()
     equivalent_support_pairs: tuple[EquivalentSupportPair, ...] = ()
     equivalent_ce_swaps: tuple[EquivalentCeSwap, ...] = ()
+    equivalent_front_back_swaps: tuple[FrontBackSwapGroup, ...] = ()
     merged_variant_count: int = 1
 
 
@@ -1588,6 +1598,7 @@ def optimize_bond_teams(
                     _try_pick_plan(sm, seed, 1, prefer_grand, 7)
                     _try_pick_plan(sm, seed, 2, prefer_grand, 7)
                     _try_pick_plan(sm, seed, 1, prefer_grand, 12)
+                    _try_pick_plan(sm, seed, 2, prefer_grand, 12)
 
     for active_locked in locked_combos:
         if needed == 0:
@@ -1655,7 +1666,10 @@ def optimize_bond_teams(
                 if bearer.sn in lock_map:
                     base_bindings.append((lock_map[bearer.sn], bearer_idx))
 
-        # 1. Per-slot equivalent servant substitutes (same gain & same CE loadout)
+        # 1. Per-slot equivalent servant substitutes (same gain & same CE loadout,
+        #    and strictly NOT unlocking a higher optimal bond gain via better CEs)
+        team_svt_cost_only = sum(_effective_servant_cost(member, request) for member in team)
+        team_fixed_slots = [slot_for_sn.get(member.sn) for member in team]
         equiv_servants_by_idx: dict[int, tuple[EquivalentServantOption, ...]] = {}
         for i, s in enumerate(team):
             if s.sn in required:
@@ -1665,6 +1679,8 @@ def optimize_bond_teams(
             other_grands = sum(1 for k in range(len(team)) if k != i and grand(team[k]))
             slot_has_reward_ce = any(bearer == i and is_rew for _, bearer, is_rew in assignment)
             slot_eff_cost = _effective_servant_cost(s, request)
+            slot_is_grand = grand(s)
+            slot_ce_mask = _ce_mask(s)
             found_equiv: list[EquivalentServantOption] = []
             for cand in ordered_candidates:
                 if cand.sn == s.sn or cand.sn in other_sns:
@@ -1684,35 +1700,112 @@ def optimize_bond_teams(
                     cand_team[i] = cand_form
                     if (
                         _eval_exact_bond_total(cand_team, party_slots, sup1, sup2, base_bindings)
-                        == gain
+                        != gain
                     ):
-                        # Determine whether special form label is actually required
-                        c_traits: set[str] = set()
-                        for sup in (sup1, sup2):
-                            if sup is not None and sup[0].applies_to(cand_form, is_bearer=True):
-                                c_traits.update(set(sup[0].required_traits).intersection(cand_form.traits))
-                                c_traits.update(
-                                    set(sup[0].required_all_traits).intersection(cand_form.traits)
+                        continue
+                    # Guard: if lower cost, grand reward slot, extra traits, Bond-15, or Mash
+                    # lets this candidate achieve a STRICTLY HIGHER total bond with better CEs,
+                    # it is NOT a mere equivalent substitute for this loadout.
+                    could_beat_with_better_ces = (
+                        cand_cost < slot_eff_cost
+                        or (cand_is_grand and not slot_is_grand)
+                        or (_ce_mask(cand_form) != slot_ce_mask)
+                        or (
+                            request.enable_bond15_bonus
+                            and (cand_form.bond_level == 15) != (s.bond_level == 15)
+                        )
+                        or (
+                            request.part2_main_quest_mash
+                            and (cand_form.sn == MASH_SN) != (s.sn == MASH_SN)
+                        )
+                    )
+                    if could_beat_with_better_ces:
+                        cand_svt_cost = team_svt_cost_only - slot_eff_cost + cand_cost
+                        cand_locked_ce_cost = sum(
+                            locked_ce_cost_for(m.sn) for m in cand_team
+                        )
+                        cand_budget = request.max_cost - (cand_svt_cost + cand_locked_ce_cost)
+                        if cand_budget >= 0:
+                            c_normal_caps = [int(not has_locked_ce(m.sn)) for m in cand_team]
+                            c_free_caps = [
+                                int(grand(m) and m.sn not in locked_reward_ces)
+                                for m in cand_team
+                            ]
+                            c_capped = [_is_servant_capped(m, request) for m in cand_team]
+                            c_shared = _shared_up_pct(cand_team)
+                            c_locked_pcts, c_locked_flats = _locked_ce_base(cand_team)
+                            if has_self_only:
+                                opt_sol = _assign_ces_general_bnb(
+                                    cand_team,
+                                    pool,
+                                    c_normal_caps,
+                                    c_free_caps,
+                                    cand_budget,
+                                    request,
+                                    team_fixed_slots,
+                                    c_locked_pcts,
+                                    c_locked_flats,
+                                    c_capped,
+                                    c_shared,
+                                    support_catalog,
+                                    slot1_auto=slot1_auto,
+                                    slot1_fixed=slot1_fixed,
+                                    has_slot2=has_slot2,
+                                    slot2_auto=slot2_auto,
+                                    slot2_fixed=slot2_fixed,
                                 )
-                        for ce_item, bearer_i in base_bindings:
-                            if ce_item[0].applies_to(cand_form, is_bearer=(bearer_i == i)):
-                                c_traits.update(
-                                    set(ce_item[0].required_traits).intersection(cand_form.traits)
+                            else:
+                                opt_sol = _assign_ces_fast_dp(
+                                    cand_team,
+                                    pool,
+                                    c_normal_caps,
+                                    c_free_caps,
+                                    cand_budget,
+                                    request,
+                                    team_fixed_slots,
+                                    c_locked_pcts,
+                                    c_locked_flats,
+                                    c_capped,
+                                    c_shared,
+                                    support_catalog,
+                                    slot1_auto=slot1_auto,
+                                    slot1_fixed=slot1_fixed,
+                                    has_slot2=has_slot2,
+                                    slot2_auto=slot2_auto,
+                                    slot2_fixed=slot2_fixed,
                                 )
-                                c_traits.update(
-                                    set(ce_item[0].required_all_traits).intersection(
-                                        cand_form.traits
-                                    )
+                            if opt_sol[0] > gain:
+                                continue
+
+                    # Determine whether special form label is actually required
+                    c_traits: set[str] = set()
+                    for sup in (sup1, sup2):
+                        if sup is not None and sup[0].applies_to(cand_form, is_bearer=True):
+                            c_traits.update(
+                                set(sup[0].required_traits).intersection(cand_form.traits)
+                            )
+                            c_traits.update(
+                                set(sup[0].required_all_traits).intersection(cand_form.traits)
+                            )
+                    for ce_item, bearer_i in base_bindings:
+                        if ce_item[0].applies_to(cand_form, is_bearer=(bearer_i == i)):
+                            c_traits.update(
+                                set(ce_item[0].required_traits).intersection(cand_form.traits)
+                            )
+                            c_traits.update(
+                                set(ce_item[0].required_all_traits).intersection(
+                                    cand_form.traits
                                 )
-                        lbl = ""
-                        if cand.sn in common_traits_by_sn and (
-                            c_traits - common_traits_by_sn[cand.sn]
-                        ):
-                            lbl = form_label_map.get((cand.sn, cand_form.traits), "")
-                        if matched_form_label is None or (lbl == "" and matched_form_label != ""):
-                            matched_form_label = lbl
-                            if lbl == "":
-                                break
+                            )
+                    lbl = ""
+                    if cand.sn in common_traits_by_sn and (
+                        c_traits - common_traits_by_sn[cand.sn]
+                    ):
+                        lbl = form_label_map.get((cand.sn, cand_form.traits), "")
+                    if matched_form_label is None or (lbl == "" and matched_form_label != ""):
+                        matched_form_label = lbl
+                        if lbl == "":
+                            break
                 if matched_form_label is not None:
                     found_equiv.append(
                         EquivalentServantOption(
@@ -1832,6 +1925,38 @@ def optimize_bond_teams(
                 alternative_ces=tuple(alts),
             )
             for targets, alts in swaps_by_alt_sig.values()
+        )
+
+        # 4. Frontline <-> Backline position swaps that yield the exact same total bond gain
+        front_indices = sorted(
+            (idx for idx in range(len(team)) if party_slots[idx] <= 3),
+            key=lambda idx: party_slots[idx],
+        )
+        back_indices = sorted(
+            (idx for idx in range(len(team)) if party_slots[idx] >= 4),
+            key=lambda idx: party_slots[idx],
+        )
+        fb_by_back_sig: dict[tuple[int, ...], list[int]] = {}
+        for fi in front_indices:
+            swappable_backs: list[int] = []
+            for bi in back_indices:
+                trial_slots = list(party_slots)
+                trial_slots[fi], trial_slots[bi] = trial_slots[bi], trial_slots[fi]
+                if (
+                    _eval_exact_bond_total(team, trial_slots, sup1, sup2, base_bindings)
+                    == gain
+                ):
+                    swappable_backs.append(bi)
+            if swappable_backs:
+                fb_by_back_sig.setdefault(tuple(swappable_backs), []).append(fi)
+        equiv_front_back_swaps = tuple(
+            FrontBackSwapGroup(
+                front_slots=tuple(party_slots[fi] for fi in f_list),
+                front_names=tuple(team[fi].name for fi in f_list),
+                back_slots=tuple(party_slots[bi] for bi in b_sig),
+                back_names=tuple(team[bi].name for bi in b_sig),
+            )
+            for b_sig, f_list in fb_by_back_sig.items()
         )
 
         indexed_order = sorted(range(len(team)), key=lambda i: party_slots[i])
@@ -1962,6 +2087,7 @@ def optimize_bond_teams(
                 notes=tuple(notes),
                 equivalent_support_pairs=tuple(equiv_sup_pairs),
                 equivalent_ce_swaps=equiv_ce_swaps,
+                equivalent_front_back_swaps=equiv_front_back_swaps,
                 merged_variant_count=merged_cnt,
             )
         )

@@ -322,13 +322,34 @@ def test_launcher_classify_and_advance_boot_to_home() -> None:
     act2, pt2, cue2 = classify_boot_screen(update_boxes)
     assert act2 == "confirm" and cue2 == "确定" and pt2 == (820, 522)
 
-    # 3) Home/quest screen -> enter home!
+    # 3) Full-screen CN announcement overlay ('游戏公告') with graphical top-right '×'
+    # Must click top-right '×' even if body text mentions home keywords or '更新' tab.
+    announcement_boxes = (
+        OcrBox("游戏公告", 548, 12, 180, 49),
+        OcrBox("【活动】冠位戴冠战与白纸化地球更新", 320, 404, 520, 40),
+        OcrBox("公告", 292, 532, 48, 24),
+        OcrBox("更新", 760, 532, 48, 24),
+    )
+    act_ann, pt_ann, cue_ann = classify_boot_screen(announcement_boxes)
+    assert act_ann == "confirm" and cue_ann == "游戏公告" and pt_ann == (1244, 34)
+
+    # Sub-announcement dialog with explicit '关闭' text button still clicks that text button
+    announcement_close_btn = (
+        OcrBox("游戏公告", 548, 12, 180, 49),
+        OcrBox("关闭", 590, 620, 100, 40),
+    )
+    act_ann2, pt_ann2, cue_ann2 = classify_boot_screen(announcement_close_btn)
+    assert act_ann2 == "confirm" and cue_ann2 == "关闭" and pt_ann2 == (640, 640)
+
+    # 4) Home/quest screen -> enter home!
     home_boxes = (OcrBox("每日任务", 950, 30, 180, 45), OcrBox("上次执行", 622, 118, 102, 30))
     act3, pt3, cue3 = classify_boot_screen(home_boxes)
     assert act3 == "home" and pt3 is None and cue3 == "每日任务"
 
-    # End-to-end loop with mock OCR: title -> update confirm -> home
-    ocr = _MockOcr([(OcrBox("FGO", 580, 120, 120, 40),), update_boxes, home_boxes])
+    # End-to-end loop with mock OCR: title -> update confirm -> announcement -> home
+    ocr = _MockOcr(
+        [(OcrBox("FGO", 580, 120, 120, 40),), update_boxes, announcement_boxes, home_boxes]
+    )
     clicks: list[tuple[int, int]] = []
     dummy = np.zeros((720, 1280, 3), dtype=np.uint8)
     result = advance_boot_to_home(
@@ -338,9 +359,144 @@ def test_launcher_classify_and_advance_boot_to_home() -> None:
         config=LaunchConfig(enter_home_timeout_sec=10.0, poll_interval_sec=0.0),
     )
     assert result.entered_home is True
-    assert result.taps_sent == 2
-    assert result.confirmations_clicked == 1
-    assert clicks == [(640, 560), (820, 522)]
+    assert result.taps_sent == 3
+    assert result.confirmations_clicked == 2
+    assert clicks == [(640, 560), (820, 522), (1244, 34)]
+
+
+def test_read_bond_screen_slots_and_stale_level_writeback(tmp_path: Path) -> None:
+    import cv2
+
+    from fgo_maa.domain.game_data import GameDataCatalog, ServantMetadata
+    from fgo_maa.domain.roster import OwnedServantRecord
+    from fgo_maa.hooks.guards import read_bond_screen_slots
+    from fgo_maa.web.roster_store import RosterStore
+
+    fixture = (
+        Path(__file__).resolve().parents[1] / "fixtures" / "result_bond" / "result_bond_01.png"
+    )
+    if fixture.is_file():
+        frame = cv2.imread(str(fixture))
+        assert frame is not None
+        mock_boxes = (
+            OcrBox("一最大值", 144, 492, 86, 30),
+            OcrBox("NEXT 387,561", 318, 527, 198, 40),
+            OcrBox("NEXT 537", 558, 527, 166, 34),
+            OcrBox("NEXT 182,132", 764, 528, 198, 38),
+            OcrBox("NEXT 114,494", 986, 527, 198, 38),
+        )
+        readings = read_bond_screen_slots(frame, ocr_boxes=mock_boxes)
+        by_slot = {r.slot: r for r in readings}
+        assert by_slot[1].is_max is True and by_slot[1].lit_gem_count == 15
+        assert by_slot[2].lit_gem_count == 14 and by_slot[2].next_exp == 387561
+        assert by_slot[3].lit_gem_count == 3 and by_slot[3].next_exp == 537
+        assert by_slot[4].lit_gem_count == 8 and by_slot[4].next_exp == 182132
+        assert by_slot[5].lit_gem_count == 7 and by_slot[5].next_exp == 114494
+
+    # Verify RosterStore.sync_servant_bond_reading overwrites stale bond level + exact bond points
+    growth = [
+        3000,
+        9125,
+        15250,
+        21375,
+        27500,
+        310000,
+        610000,
+        930000,
+        1270000,
+        1640000,
+        2730000,
+        3960000,
+        5320000,
+        6820000,
+        8460000,
+    ]
+    cat = GameDataCatalog(
+        servants=(
+            ServantMetadata(sn="100100", name="阿尔托莉雅", servant_class="Saber", rarity=5),
+        )
+    )
+    store = RosterStore(tmp_path / "roster.db")
+    try:
+        store.set_master_metadata({"100100": {"name": "阿尔托莉雅", "bond_growth": growth}})
+        # Stale warehouse record says Lv.5, while real battle result shows Lv.7 (gem 8 partial)
+        store.upsert_servant(
+            OwnedServantRecord(
+                sn="100100",
+                name="阿尔托莉雅",
+                owned=True,
+                bond_level=5,
+                bond_points=30000,
+            )
+        )
+        updated = store.sync_servant_bond_reading(
+            "100100",
+            lit_gem_count=8,
+            last_gem_full=False,
+            next_exp=182132,
+            is_max=False,
+            catalog=cat,
+        )
+        assert updated is not None
+        assert updated.bond_level == 7
+        assert updated.bond_points == growth[7] - 182132
+        assert updated.bond_capped is False
+
+        # High-fill gem 3 (91.2% full, NEXT 537 out of 6125) resolves to Lv.2 (not Lv.3!)
+        updated_low = store.sync_servant_bond_reading(
+            "100100",
+            lit_gem_count=3,
+            last_gem_full=True,
+            next_exp=537,
+            is_max=False,
+            catalog=cat,
+        )
+        assert updated_low is not None
+        assert updated_low.bond_level == 2
+        assert updated_low.bond_points == growth[2] - 537
+
+        # Bond 13->14 (lit_gem_count=14, NEXT 387,561) also updates dreamfire bond_limit >= 14
+        updated_high = store.sync_servant_bond_reading(
+            "100100",
+            lit_gem_count=14,
+            last_gem_full=False,
+            next_exp=387561,
+            is_max=False,
+            catalog=cat,
+        )
+        assert updated_high is not None
+        assert updated_high.bond_level == 13
+        assert updated_high.bond_limit >= 14
+        assert updated_high.bond_points == growth[13] - 387561
+
+        # OCR glitch (next_exp exceeds step span) must NOT corrupt existing record
+        glitched = store.sync_servant_bond_reading(
+            "100100",
+            lit_gem_count=8,
+            last_gem_full=False,
+            next_exp=99_999_999,
+            is_max=False,
+            catalog=cat,
+        )
+        assert glitched is None
+        assert store.get_servant("100100", cat).bond_level == 13
+
+        # Max Bond 15 overwrites bond_level=15, bond_capped=True, bond_points=growth[14]
+        maxed = store.sync_servant_bond_reading(
+            "100100",
+            lit_gem_count=15,
+            last_gem_full=True,
+            next_exp=None,
+            is_max=True,
+            catalog=cat,
+        )
+        assert maxed is not None
+        assert maxed.bond_level == 15
+        assert maxed.bond_limit == 15
+        assert maxed.bond_capped is True
+        assert maxed.bond_points == growth[14]
+    finally:
+        store.close()
 
 
 # ---------------------------------------------------------------------------

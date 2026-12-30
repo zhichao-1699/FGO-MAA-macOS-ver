@@ -64,6 +64,7 @@ class StorageLayout:
     master_db_dir: Path
     master_ce_templates_dir: Path
     user_data_dir: Path
+    master_cache_dir: Path
     user_ce_templates_dir: Path
     roster_db: Path
     presets_path: Path
@@ -92,8 +93,8 @@ def resolve_default_project_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def _default_user_data_dir(root: Path) -> Path:
-    """Resolve personal user_data dir: beside `.app`, beside `source/`, or under `root`."""
+def resolve_default_user_data_dir(root: Path) -> Path:
+    """Resolve default personal user_data dir: beside `.app`, beside `source/`, or under `root`."""
     if getattr(sys, "frozen", False):
         bundle_parent = resolve_app_bundle_parent()
         if bundle_parent is not None:
@@ -106,11 +107,215 @@ def _default_user_data_dir(root: Path) -> Path:
     return root / "user_data"
 
 
+def _default_user_data_dir(root: Path) -> Path:
+    return resolve_default_user_data_dir(root)
+
+
+def default_storage_config_path() -> Path:
+    """Return OS-standard config file storing the user's chosen `user_data` path."""
+    env_cfg = os.environ.get("FGO_MAA_STORAGE_CONFIG_PATH", "").strip()
+    if env_cfg:
+        return Path(env_cfg).expanduser().resolve()
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "FGO-MAA" / "storage.json"
+    return Path.home() / ".config" / "fgo-maa" / "storage.json"
+
+
+def read_user_storage_config(config_path: Path | None = None) -> dict[str, Any]:
+    path = config_path if config_path is not None else default_storage_config_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_user_storage_config(
+    user_data_dir: Path,
+    *,
+    config_path: Path | None = None,
+) -> Path:
+    path = config_path if config_path is not None else default_storage_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "user_data_dir": str(user_data_dir.expanduser().resolve()),
+        "configured": True,
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(json.dumps(payload, ensure_ascii=False, indent=2))
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _should_read_persisted_storage_config(root: Path) -> bool:
+    if getattr(sys, "frozen", False):
+        return True
+    return root.name == "source" and (
+        (root.parent / "user_data").is_dir() or (root.parent / "AGENTS.md").is_file()
+    )
+
+
+def normalize_target_user_data_dir(raw_target: Path | str) -> Path:
+    """Resolve a user-chosen folder into a clean `user_data` directory path.
+
+    If the user picks a general parent folder (e.g. `~/Documents`) that is not already named
+    `user_data` and does not already hold FGO-MAA personal files, place data inside
+    `<picked>/user_data` so unrelated files stay clean.
+    """
+    p = Path(str(raw_target).strip()).expanduser().resolve()
+    if p.name == "user_data":
+        return p
+    if (p / "roster.db").is_file() or (p / "presets.json").is_file():
+        return p
+    return p / "user_data"
+
+
+def _has_meaningful_user_data(directory: Path) -> bool:
+    """Return True if `directory` holds non-empty user roster, presets, or custom templates."""
+    if not directory.is_dir():
+        return False
+    presets_file = directory / "presets.json"
+    if presets_file.is_file():
+        try:
+            raw = json.loads(presets_file.read_text(encoding="utf-8"))
+            if isinstance(raw, list) and len(raw) > 0:
+                return True
+        except Exception:
+            pass
+    roster_db = directory / "roster.db"
+    if roster_db.is_file() and roster_db.stat().st_size > 0:
+        try:
+            with sqlite3.connect(str(roster_db)) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM owned_servants WHERE owned = 1"
+                ).fetchone()
+                if row and int(row[0]) > 0:
+                    return True
+        except Exception:
+            pass
+    ce_dir = directory / "support_templates" / "ces"
+    if ce_dir.is_dir() and any(ce_dir.glob("*.png")):
+        return True
+    return False
+
+
+def migrate_user_data_directory(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    forbidden_roots: Sequence[Path] = (),
+    strategy: str = "auto",
+) -> dict[str, Any]:
+    """Safely copy or switch personal user_data from `src_dir` to `dst_dir`.
+
+    - WAL-safe for SQLite databases and non-destructive: keeps `src_dir` intact as a backup.
+    - When `strategy == "switch_only"`, binds directly to `dst_dir` without copying.
+    - When `strategy == "auto"`, if `dst_dir` already holds FGO-MAA data and `src_dir` has no
+      meaningful personal data yet (typical first-launch linking an existing folder), adopts
+      `dst_dir` without overwriting it.
+    - If copying into a `dst_dir` that already contains conflicting files, backs up the
+      conflicting destination files into `dst_dir/_backup_before_migrate_<ts>/` first.
+    """
+    src = src_dir.expanduser().resolve()
+    dst = dst_dir.expanduser().resolve()
+
+    if any(part.endswith(".app") for part in dst.parts):
+        raise ValueError("不能将个人数据目录迁移到 .app 应用包内部（升级覆盖会丢失数据）")
+    for forb in forbidden_roots:
+        forb_res = forb.expanduser().resolve()
+        if dst == forb_res or forb_res in dst.parents:
+            raise ValueError(f"目标路径位于受保护目录内：{forb_res}")
+    if src != dst and src in dst.parents:
+        raise ValueError("目标路径不能位于当前个人数据目录的子文件夹内")
+
+    dst.mkdir(parents=True, exist_ok=True)
+    if src == dst or not src.is_dir():
+        return {
+            "migrated": False,
+            "adopted_existing": False,
+            "source_dir": str(src),
+            "target_dir": str(dst),
+            "copied_files": 0,
+            "backup_dir": "",
+        }
+
+    dst_has_data = (dst / "roster.db").is_file() or (dst / "presets.json").is_file()
+    if strategy == "switch_only":
+        return {
+            "migrated": False,
+            "adopted_existing": dst_has_data,
+            "source_dir": str(src),
+            "target_dir": str(dst),
+            "copied_files": 0,
+            "backup_dir": "",
+        }
+    if strategy == "auto" and dst_has_data and not _has_meaningful_user_data(src):
+        return {
+            "migrated": False,
+            "adopted_existing": True,
+            "source_dir": str(src),
+            "target_dir": str(dst),
+            "copied_files": 0,
+            "backup_dir": "",
+        }
+
+    skip_names = {"desktop.lock", "desktop.port", ".DS_Store"}
+    backup_dir: Path | None = None
+    copied = 0
+    for item in src.rglob("*"):
+        rel = item.relative_to(src)
+        if any(part in skip_names for part in rel.parts):
+            continue
+        if rel.parts and rel.parts[0].startswith("_backup_before_migrate_"):
+            continue
+        if item.name.endswith(("-wal", "-shm", ".tmp")):
+            continue
+        target_item = dst / rel
+        if item.is_dir():
+            target_item.mkdir(parents=True, exist_ok=True)
+            continue
+        if not item.is_file() or item.is_symlink():
+            continue
+        target_item.parent.mkdir(parents=True, exist_ok=True)
+        if target_item.is_file():
+            if backup_dir is None:
+                ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+                backup_dir = dst / f"_backup_before_migrate_{ts}"
+            bak_target = backup_dir / rel
+            bak_target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target_item, bak_target)
+        if item.suffix == ".db":
+            _copy_sqlite_consistent(item, target_item)
+        else:
+            shutil.copy2(item, target_item)
+        copied += 1
+
+    return {
+        "migrated": True,
+        "adopted_existing": False,
+        "source_dir": str(src),
+        "target_dir": str(dst),
+        "copied_files": copied,
+        "backup_dir": str(backup_dir) if backup_dir is not None else "",
+    }
+
+
 def resolve_storage_layout(
     project_root: Path,
     *,
     master_db_dir: Path | None = None,
     user_data_dir: Path | None = None,
+    storage_config_path: Path | None = None,
     roster_db: Path | str | None = None,
     presets_path: Path | None = None,
     run_settings_path: Path | None = None,
@@ -125,10 +330,28 @@ def resolve_storage_layout(
         if master_db_dir is not None
         else (Path(env_master) if env_master else root / "database" / "master")
     ).resolve()
+
+    persisted_user_dir: Path | None = None
+    if user_data_dir is None and not env_user and (
+        storage_config_path is not None or _should_read_persisted_storage_config(root)
+    ):
+        cfg = read_user_storage_config(storage_config_path)
+        raw_saved = str(cfg.get("user_data_dir") or "").strip()
+        if raw_saved:
+            persisted_user_dir = Path(raw_saved).expanduser()
+
     resolved_user = (
         user_data_dir
         if user_data_dir is not None
-        else (Path(env_user) if env_user else _default_user_data_dir(root))
+        else (
+            Path(env_user)
+            if env_user
+            else (
+                persisted_user_dir
+                if persisted_user_dir is not None
+                else resolve_default_user_data_dir(root)
+            )
+        )
     ).resolve()
 
     resolved_roster = (
@@ -153,6 +376,7 @@ def resolve_storage_layout(
         master_db_dir=resolved_master,
         master_ce_templates_dir=resolved_master / "ce_templates",
         user_data_dir=resolved_user,
+        master_cache_dir=resolved_user / "master_cache",
         user_ce_templates_dir=resolved_user / "support_templates" / "ces",
         roster_db=resolved_roster,
         presets_path=resolved_presets,
@@ -160,6 +384,51 @@ def resolve_storage_layout(
         telemetry_db=resolved_telemetry,
         log_dir=resolved_logs,
     )
+
+
+def _read_master_meta(master_dir: Path) -> dict[str, Any]:
+    meta_path = master_dir / "meta.json"
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def resolve_active_master_db_dir(layout: StorageLayout) -> Path:
+    """Pick the freshest valid Master DB between bundled master_db_dir and user master_cache_dir."""
+    bundled_svts = layout.master_db_dir / "servants.json"
+    cache_svts = layout.master_cache_dir / "servants.json"
+    if not cache_svts.is_file():
+        return layout.master_db_dir
+    if not bundled_svts.is_file():
+        return layout.master_cache_dir
+
+    bundled_meta = _read_master_meta(layout.master_db_dir)
+    cache_meta = _read_master_meta(layout.master_cache_dir)
+    bundled_ts = _parse_iso_timestamp(bundled_meta.get("built_at"))
+    cache_ts = _parse_iso_timestamp(cache_meta.get("built_at"))
+    if cache_ts is not None and bundled_ts is not None:
+        return layout.master_cache_dir if cache_ts >= bundled_ts else layout.master_db_dir
+    if cache_ts is not None and bundled_ts is None:
+        return layout.master_cache_dir
+    bundled_cnt = int(bundled_meta.get("servant_count") or 0)
+    cache_cnt = int(cache_meta.get("servant_count") or 0)
+    if cache_cnt >= bundled_cnt and cache_cnt > 0:
+        return layout.master_cache_dir
+    return layout.master_db_dir
 
 
 def _copy_sqlite_consistent(src: Path, dst: Path) -> None:
@@ -325,23 +594,33 @@ def extract_multi_form_profiles_from_atlas(
 
 def build_master_database(
     *,
-    atlas_dir: Path,
+    atlas_dir: Path | None = None,
     output_dir: Path,
+    raw_servants: Sequence[Mapping[str, Any]] | None = None,
+    seed_master_dir: Path | None = None,
     bbc_servant_path: Path | None = None,
     bbc_master_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Compile compact, offline-ready, shareable Master DB under `database/master/`."""
+    """Compile compact, offline-ready, shareable Master DB under `output_dir`.
+
+    When `seed_master_dir` is provided (e.g. bundled read-only Master DB inside `FGO-MAA.app`),
+    existing community aliases, auxiliary catalogs (`master_equips.json`, `command_codes.json`,
+    `equips.json`), and seed entries not covered by a partial sync are preserved seamlessly.
+    """
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    svt_raw_path = atlas_dir / "nice_servant.json"
-    raw_servants: list[dict[str, Any]] = []
-    if svt_raw_path.is_file():
-        raw_servants = json.loads(svt_raw_path.read_text(encoding="utf-8"))
+    raw_servants_list: list[Mapping[str, Any]] = []
+    if raw_servants is not None:
+        raw_servants_list = [item for item in raw_servants if isinstance(item, Mapping)]
+    elif atlas_dir is not None:
+        svt_raw_path = atlas_dir / "nice_servant.json"
+        if svt_raw_path.is_file():
+            raw_servants_list = json.loads(svt_raw_path.read_text(encoding="utf-8"))
 
-    atlas_parsed = parse_atlas_nice_servants(raw_servants) if raw_servants else {}
+    atlas_parsed = parse_atlas_nice_servants(raw_servants_list) if raw_servants_list else {}
     raw_by_sn = {
         str(item["id"]): item
-        for item in raw_servants
+        for item in raw_servants_list
         if item.get("id") is not None and item.get("type") in {"normal", "heroine"}
     }
 
@@ -355,47 +634,101 @@ def build_master_database(
     )
     bbc_by_sn = {s.sn: s for s in bbc_catalog.servants if s.sn}
 
+    def _first_existing_file(filename: str) -> Path | None:
+        for base in (output_dir, seed_master_dir):
+            if base is not None:
+                cand = base / filename
+                if cand.is_file():
+                    return cand
+        return None
+
+    existing_by_sn: dict[str, dict[str, Any]] = {}
     existing_aliases_by_sn: dict[str, list[str]] = {}
-    existing_svts_out = output_dir / "servants.json"
-    if existing_svts_out.is_file():
+    existing_svts_file = _first_existing_file("servants.json")
+    if existing_svts_file is not None:
         try:
-            loaded_svts = json.loads(existing_svts_out.read_text(encoding="utf-8"))
+            loaded_svts = json.loads(existing_svts_file.read_text(encoding="utf-8"))
             if isinstance(loaded_svts, list):
                 for item in loaded_svts:
-                    if isinstance(item, Mapping) and item.get("sn") and item.get("aliases"):
-                        existing_aliases_by_sn[str(item["sn"])] = [
-                            str(a).strip() for a in item["aliases"] if str(a).strip()
-                        ]
+                    if isinstance(item, Mapping) and item.get("sn"):
+                        sn_key = str(item["sn"])
+                        existing_by_sn[sn_key] = dict(item)
+                        if item.get("aliases"):
+                            existing_aliases_by_sn[sn_key] = [
+                                str(a).strip() for a in item["aliases"] if str(a).strip()
+                            ]
         except Exception:
+            existing_by_sn = {}
             existing_aliases_by_sn = {}
 
-    multi_form_profiles = extract_multi_form_profiles_from_atlas(raw_servants)
+    multi_form_profiles = extract_multi_form_profiles_from_atlas(raw_servants_list)
+    # Preserve seed multi-form profiles for servants not present in a partial raw_servants update.
+    seed_mf_file = _first_existing_file("multi_form_servants.json")
+    if seed_mf_file is not None:
+        try:
+            loaded_mf = json.loads(seed_mf_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_mf, list):
+                existing_mf_sns = {p.sn for p in multi_form_profiles}
+                for entry in loaded_mf:
+                    if isinstance(entry, Mapping):
+                        prof = ServantFormProfile.model_validate(entry)
+                        if prof.sn not in existing_mf_sns and prof.sn not in raw_by_sn:
+                            multi_form_profiles.append(prof)
+        except Exception:
+            pass
+
     forms_by_sn: dict[str, list[ServantFormProfile]] = {}
     for prof in multi_form_profiles:
         forms_by_sn.setdefault(prof.sn, []).append(prof)
 
-    # Merge Atlas CN + BBC aliases into one authoritative, compact list
-    all_sns = list(dict.fromkeys([*bbc_by_sn.keys(), *atlas_parsed.keys()]))
+    # Merge Atlas CN + BBC + seed entries into one authoritative, compact list
+    all_sns = list(
+        dict.fromkeys([*existing_by_sn.keys(), *bbc_by_sn.keys(), *atlas_parsed.keys()])
+    )
     servants_out: list[dict[str, Any]] = []
     for sn in all_sns:
         bbc_s = bbc_by_sn.get(sn)
         atlas_s = atlas_parsed.get(sn)
         raw_s = raw_by_sn.get(sn)
+        seed_s = existing_by_sn.get(sn)
 
-        name = (atlas_s["name"] if atlas_s and atlas_s.get("name") else "") or (
-            bbc_s.name if bbc_s else sn
+        if atlas_s is None and bbc_s is None and seed_s is not None:
+            # Preserve existing bundled/seed servant when absent from a partial Atlas payload.
+            seed_copy = dict(seed_s)
+            seed_copy.setdefault("collection_no", 0)
+            seed_copy.setdefault("form_category", classify_form_category(forms_by_sn.get(sn, [])))
+            servants_out.append(seed_copy)
+            continue
+
+        name = (
+            (atlas_s["name"] if atlas_s and atlas_s.get("name") else "")
+            or (bbc_s.name if bbc_s else "")
+            or (str(seed_s.get("name", "")) if seed_s else "")
+            or sn
         )
         raw_cls = str(
-            (raw_s or {}).get("className") or (bbc_s.servant_class if bbc_s else "")
+            (raw_s or {}).get("className")
+            or (bbc_s.servant_class if bbc_s else "")
+            or (seed_s.get("servant_class", "") if seed_s else "")
         ).strip().lower()
         servant_class = CLASS_DISPLAY_MAP.get(
             raw_cls,
-            bbc_s.servant_class if (bbc_s and bbc_s.servant_class) else raw_cls.title(),
+            bbc_s.servant_class
+            if (bbc_s and bbc_s.servant_class)
+            else (
+                str(seed_s.get("servant_class", ""))
+                if (seed_s and seed_s.get("servant_class"))
+                else raw_cls.title()
+            ),
         )
         rarity = (
             int(raw_s["rarity"])
             if raw_s and raw_s.get("rarity") is not None
-            else (bbc_s.rarity if bbc_s else 5)
+            else (
+                bbc_s.rarity
+                if bbc_s
+                else (int(seed_s.get("rarity", 5)) if seed_s else 5)
+            )
         )
         cost = (
             int(atlas_s["cost"])
@@ -407,6 +740,8 @@ def build_master_database(
             nps = raw_s.get("noblePhantasms") or []
             if nps:
                 np_color = NP_CARD_MAP.get(str(nps[-1].get("card", "")).lower())
+        if np_color is None and seed_s:
+            np_color = seed_s.get("np_color")
 
         aliases_set: list[str] = list(bbc_s.aliases) if bbc_s else []
         aliases_set.extend(existing_aliases_by_sn.get(sn, ()))
@@ -418,16 +753,41 @@ def build_master_database(
                     aliases_set.append(dn)
         aliases = list(dict.fromkeys(a.strip() for a in aliases_set if a and a.strip()))
 
+        has_raw_skills = bool(raw_s and raw_s.get("skills"))
         skill_names = (
             list(atlas_s["skill_names"])
-            if atlas_s and atlas_s.get("skill_names")
-            else (list(bbc_s.skill_names) if bbc_s else [])
+            if (atlas_s and has_raw_skills and atlas_s.get("skill_names"))
+            else (
+                list(seed_s["skill_names"])
+                if (seed_s and seed_s.get("skill_names"))
+                else (
+                    list(atlas_s["skill_names"])
+                    if (atlas_s and atlas_s.get("skill_names"))
+                    else (list(bbc_s.skill_names) if bbc_s else [])
+                )
+            )
         )
-        skill_icons = list(atlas_s.get("skill_icons", [])) if atlas_s else []
+        skill_icons = (
+            list(atlas_s.get("skill_icons", []))
+            if (atlas_s and has_raw_skills and any(atlas_s.get("skill_icons") or ()))
+            else (
+                list(seed_s.get("skill_icons", []))
+                if (seed_s and any(seed_s.get("skill_icons") or ()))
+                else (list(atlas_s.get("skill_icons", [])) if atlas_s else [])
+            )
+        )
         skill_target_kinds = (
             list(atlas_s["skill_target_kinds"])
-            if atlas_s and atlas_s.get("skill_target_kinds")
-            else ([k.value for k in bbc_s.skill_target_kinds] if bbc_s else [])
+            if (atlas_s and has_raw_skills and atlas_s.get("skill_target_kinds"))
+            else (
+                list(seed_s["skill_target_kinds"])
+                if (seed_s and seed_s.get("skill_target_kinds"))
+                else (
+                    list(atlas_s["skill_target_kinds"])
+                    if (atlas_s and atlas_s.get("skill_target_kinds"))
+                    else ([k.value for k in bbc_s.skill_target_kinds] if bbc_s else [])
+                )
+            )
         )
         svt_forms = forms_by_sn.get(sn, [])
 
@@ -437,6 +797,10 @@ def build_master_database(
                 np_nm = str(np_entry.get("name", "")).strip()
                 if np_nm and np_nm not in {"？？？", "???"} and np_nm not in np_names:
                     np_names.append(np_nm)
+        if not np_names and seed_s:
+            for np_nm in seed_s.get("np_names") or ():
+                if np_nm and np_nm not in np_names:
+                    np_names.append(str(np_nm))
         for prof in svt_forms:
             for np_nm in prof.np_names:
                 if np_nm and np_nm not in np_names:
@@ -445,7 +809,30 @@ def build_master_database(
         collection_no = int(
             (raw_s or {}).get("collectionNo")
             or (atlas_s or {}).get("collection_no")
+            or (seed_s or {}).get("collection_no")
             or 0
+        )
+        avatar_url = (
+            (atlas_s.get("avatar_url", "") if atlas_s else "")
+            or (str(seed_s.get("avatar_url", "")) if seed_s else "")
+        )
+        traits = (
+            list(atlas_s.get("traits", []))
+            if (atlas_s and (atlas_s.get("traits") or raw_s))
+            else (list(seed_s.get("traits", [])) if seed_s else [])
+        )
+        has_raw_variants = bool(
+            atlas_s and (atlas_s.get("trait_variants") or (raw_s and raw_s.get("ascensionAdd")))
+        )
+        trait_variants = (
+            list(atlas_s.get("trait_variants", []))
+            if (atlas_s and has_raw_variants)
+            else (list(seed_s.get("trait_variants", [])) if seed_s else [])
+        )
+        bond_growth = (
+            list(atlas_s.get("bond_growth", []))
+            if (atlas_s and atlas_s.get("bond_growth"))
+            else (list(seed_s.get("bond_growth", [])) if seed_s else [])
         )
         servants_out.append(
             {
@@ -457,10 +844,10 @@ def build_master_database(
                 "cost": cost,
                 "np_color": np_color,
                 "np_names": np_names,
-                "avatar_url": atlas_s.get("avatar_url", "") if atlas_s else "",
-                "traits": list(atlas_s.get("traits", [])) if atlas_s else [],
-                "trait_variants": list(atlas_s.get("trait_variants", [])) if atlas_s else [],
-                "bond_growth": list(atlas_s.get("bond_growth", [])) if atlas_s else [],
+                "avatar_url": avatar_url,
+                "traits": traits,
+                "trait_variants": trait_variants,
+                "bond_growth": bond_growth,
                 "aliases": aliases,
                 "skill_names": skill_names,
                 "skill_icons": skill_icons,
@@ -472,10 +859,11 @@ def build_master_database(
     servants_out.sort(key=lambda x: (x["collection_no"] == 0, x["collection_no"], x["sn"]))
 
     # Master equips (preserve existing bundled offline master DB if source files are absent)
-    mc_file = atlas_dir / "nice_mystic_code.json"
+    mc_file = (atlas_dir / "nice_mystic_code.json") if atlas_dir is not None else None
     existing_mc_out = output_dir / "master_equips.json"
+    fallback_mc_file = _first_existing_file("master_equips.json")
     master_equips_out: list[dict[str, Any]] | None = None
-    if mc_file.is_file():
+    if mc_file is not None and mc_file.is_file():
         master_equips_out = parse_atlas_mystic_codes(
             json.loads(mc_file.read_text(encoding="utf-8"))
         )
@@ -491,35 +879,37 @@ def build_master_database(
             }
             for m in bbc_catalog.master_equips
         ]
-    elif existing_mc_out.is_file():
+    elif fallback_mc_file is not None:
         try:
-            loaded_mcs = json.loads(existing_mc_out.read_text(encoding="utf-8"))
+            loaded_mcs = json.loads(fallback_mc_file.read_text(encoding="utf-8"))
             if isinstance(loaded_mcs, list):
                 master_equips_out = loaded_mcs
         except Exception:
             master_equips_out = None
 
     # Command codes (preserve existing bundled offline master DB if source file is absent)
-    cc_file = atlas_dir / "nice_command_code.json"
+    cc_file = (atlas_dir / "nice_command_code.json") if atlas_dir is not None else None
     existing_cc_out = output_dir / "command_codes.json"
+    fallback_cc_file = _first_existing_file("command_codes.json")
     command_codes_out: list[dict[str, Any]] | None = None
-    if cc_file.is_file():
+    if cc_file is not None and cc_file.is_file():
         command_codes_out = parse_atlas_command_codes(
             json.loads(cc_file.read_text(encoding="utf-8"))
         )
-    elif existing_cc_out.is_file():
+    elif fallback_cc_file is not None:
         try:
-            loaded_ccs = json.loads(existing_cc_out.read_text(encoding="utf-8"))
+            loaded_ccs = json.loads(fallback_cc_file.read_text(encoding="utf-8"))
             if isinstance(loaded_ccs, list):
                 command_codes_out = loaded_ccs
         except Exception:
             command_codes_out = None
 
     # Compact Craft Essence catalog (for instant offline search + auto template fetch)
-    eq_file = atlas_dir / "nice_equip.json"
+    eq_file = (atlas_dir / "nice_equip.json") if atlas_dir is not None else None
     existing_eq_out = output_dir / "equips.json"
+    fallback_eq_file = _first_existing_file("equips.json")
     equips_out: list[dict[str, Any]] | None = None
-    if eq_file.is_file():
+    if eq_file is not None and eq_file.is_file():
         try:
             raw_eqs = json.loads(eq_file.read_text(encoding="utf-8"))
             if isinstance(raw_eqs, list):
@@ -540,9 +930,9 @@ def build_master_database(
                 )
         except Exception:
             equips_out = None
-    elif existing_eq_out.is_file():
+    elif fallback_eq_file is not None:
         try:
-            loaded_eqs = json.loads(existing_eq_out.read_text(encoding="utf-8"))
+            loaded_eqs = json.loads(fallback_eq_file.read_text(encoding="utf-8"))
             if isinstance(loaded_eqs, list):
                 equips_out = loaded_eqs
         except Exception:
@@ -561,13 +951,13 @@ def build_master_database(
         "multi_form_profile_count": len(multi_forms_out),
         "multi_form_summary": {
             "distinct_kit_by_name": sum(
-                1 for s in servants_out if s["form_category"] == "distinct_kit_by_name"
+                1 for s in servants_out if s.get("form_category") == "distinct_kit_by_name"
             ),
             "distinct_kit_by_np": sum(
-                1 for s in servants_out if s["form_category"] == "distinct_kit_by_np"
+                1 for s in servants_out if s.get("form_category") == "distinct_kit_by_np"
             ),
             "same_kit_multi_name": sum(
-                1 for s in servants_out if s["form_category"] == "same_kit_multi_name"
+                1 for s in servants_out if s.get("form_category") == "same_kit_multi_name"
             ),
         },
     }

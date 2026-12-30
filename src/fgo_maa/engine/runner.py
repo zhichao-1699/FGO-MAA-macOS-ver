@@ -112,6 +112,7 @@ class RunnerConfig:
     jitter_px: int = 0
     jitter_sec: float = 0.0
     no_speedup_tap: bool = False
+    playtools_port: int | None = None
     enable_telemetry: bool = False
     telemetry_db: Path = Path("debug/telemetry.db")
     teapot: bool = False
@@ -343,18 +344,49 @@ class _M4PartyStartAction(CustomAction):
 
 
 class _M45ResultBondAction(CustomAction):
-    """Inspect bond screen for max bond slots before advancing."""
+    """Inspect bond screen for max/9-bond guards and emit live bond progress for writeback."""
 
-    def __init__(self, bond_guard: BondGuardHook) -> None:
+    def __init__(
+        self,
+        bond_guard: BondGuardHook,
+        hook_bus: HookBus | None = None,
+        session_id_getter=None,
+        run_index_getter=None,
+    ) -> None:
         super().__init__()
         self._bond_guard = bond_guard
+        self._hook_bus = hook_bus
+        self._session_id_getter = session_id_getter
+        self._run_index_getter = run_index_getter
 
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         ctrl = context.tasker.controller
         if ctrl.post_screencap().wait().succeeded and ctrl.cached_image is not None:
-            triggered = self._bond_guard.inspect_bond_frame(ctrl.cached_image)
+            triggered = self._bond_guard.inspect_bond_frame(
+                ctrl.cached_image,
+                read_all_slots=True,
+            )
             if triggered:
                 logger.warning("BondGuard triggered stop: %s", self._bond_guard.stop_reason)
+            if self._hook_bus is not None and (
+                self._bond_guard.last_readings
+                or self._bond_guard.triggered_slots
+                or self._bond_guard.triggered_bond_9_slots
+            ):
+                self._hook_bus.emit(
+                    HookEvent(
+                        event_type=HookEventType.BOND_OBSERVED,
+                        session_id=self._session_id_getter() if self._session_id_getter else "",
+                        run_index=self._run_index_getter() if self._run_index_getter else 0,
+                        payload={
+                            "bond_slot_readings": [
+                                r.to_dict() for r in self._bond_guard.last_readings
+                            ],
+                            "max_bond_slots": list(self._bond_guard.triggered_slots),
+                            "bond_9_slots": list(self._bond_guard.triggered_bond_9_slots),
+                        },
+                    )
+                )
         ok = ctrl.post_click(640, 620).wait().succeeded
         return CustomAction.RunResult(success=bool(ok))
 
@@ -664,9 +696,7 @@ class FgoRunner:
             self.hook_bus.register(self.teapot_hook)
 
         if self.config.bond_guard is not None and self.config.bond_guard.enabled:
-            bond_ocr = (
-                AppleVisionOcrEngine() if self.config.bond_guard.stop_on_bond_9 else None
-            )
+            bond_ocr = AppleVisionOcrEngine()
             self.bond_guard_hook = BondGuardHook.from_outer_dir(
                 _find_image_subdir(self.config.resource_dirs, "outer"),
                 self.config.bond_guard,
@@ -903,7 +933,12 @@ class FgoRunner:
         if self.bond_guard_hook is not None:
             self.resource.register_custom_action(
                 "FgoM45ResultBond",
-                _M45ResultBondAction(self.bond_guard_hook),
+                _M45ResultBondAction(
+                    self.bond_guard_hook,
+                    hook_bus=self.hook_bus,
+                    session_id_getter=lambda: self._active_session_id,
+                    run_index_getter=lambda: self._current_run_index,
+                ),
             )
 
         if self.drop_stop_hook is not None:

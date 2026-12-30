@@ -20,6 +20,7 @@ import { GuideTab } from './components/GuideTab';
 import { PlanStudioTab } from './components/PlanStudioTab';
 import { RosterTab } from './components/RosterTab';
 import { RunControlModal } from './components/RunControlModal';
+import { StorageSetupModal } from './components/StorageSetupModal';
 import { ToolsTab } from './components/ToolsTab';
 import { loadPersisted, savePersisted } from './utils/persist';
 import {
@@ -37,6 +38,8 @@ import {
   type RunSettings,
   type RunStateSnapshot,
   type SessionRecord,
+  type StorageInfo,
+  type StorageMigrateResponse,
   type TaskPluginInfo,
   type WebEventMessage,
 } from './types';
@@ -133,6 +136,9 @@ export default function App() {
   });
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const [runControlMinimized, setRunControlMinimized] = useState(false);
+  const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
+  const [firstLaunchModalOpen, setFirstLaunchModalOpen] = useState(false);
+  const [storageVersion, setStorageVersion] = useState(0);
   const lastRunIdRef = useRef<string>('');
   const saveRunSettingsTimer = useRef<number | null>(null);
   const pendingRunSettingsRef = useRef<RunSettings | null>(null);
@@ -178,17 +184,27 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [status, presetList, savedRunSettings, sessionList, taskList, anomalyList, equips, ccs] =
-        await Promise.all([
-          api.getStatus(),
-          api.listPresets(),
-          api.getRunSettings(),
-          api.listSessions(20),
-          api.listTasks(),
-          api.listAnomalies(),
-          api.listMasterEquips(),
-          api.listCommandCodes('', 250),
-        ]);
+      const [
+        status,
+        presetList,
+        savedRunSettings,
+        sessionList,
+        taskList,
+        anomalyList,
+        equips,
+        ccs,
+        storage,
+      ] = await Promise.all([
+        api.getStatus(),
+        api.listPresets(),
+        api.getRunSettings(),
+        api.listSessions(20),
+        api.listTasks(),
+        api.listAnomalies(),
+        api.listMasterEquips(),
+        api.listCommandCodes('', 250),
+        api.getStorageInfo(),
+      ]);
       setRun(status.run);
       setDevice(status.device);
       const normalizedPresets = presetList.map(normalizePreset);
@@ -199,6 +215,10 @@ export default function App() {
       setAnomalies(anomalyList);
       setMasterEquips(equips);
       setCommandCodes(ccs);
+      setStorageInfo(storage);
+      if (storage.needs_storage_setup) {
+        setFirstLaunchModalOpen(true);
+      }
       if (!hydratedFromServerRef.current && normalizedPresets.length > 0) {
         hydratedFromServerRef.current = true;
         setActivePreset((prev) => {
@@ -213,6 +233,18 @@ export default function App() {
       notify(`加载后端状态失败：${err instanceof Error ? err.message : String(err)}`, true);
     }
   }, [notify]);
+
+  const handleStorageMigrated = useCallback(
+    (res: StorageMigrateResponse) => {
+      setStorageInfo(res.storage);
+      setFirstLaunchModalOpen(false);
+      hydratedFromServerRef.current = false;
+      initialSavedDraftRef.current = null;
+      setStorageVersion((v) => v + 1);
+      void refreshAll();
+    },
+    [refreshAll]
+  );
 
   useEffect(() => {
     refreshAll();
@@ -557,6 +589,38 @@ export default function App() {
               ? '启动进主界面中...'
               : '启动游戏'}
           </button>
+          <div className="mt-2.5 space-y-1">
+            <div className="flex items-center justify-between text-[11px]">
+              <label
+                htmlFor="playtools-port-input"
+                className="font-medium text-[var(--text-secondary)]"
+              >
+                MaaTools 端口
+              </label>
+              <span className="text-[10px] text-[var(--text-muted)]">留空自动</span>
+            </div>
+            <input
+              id="playtools-port-input"
+              type="text"
+              inputMode="numeric"
+              disabled={isRunBusy}
+              value={runSettings.playtools_port ?? ''}
+              onChange={(e) => {
+                const digits = e.target.value.replace(/\D/g, '').slice(0, 5);
+                if (!digits) {
+                  handleRunSettingsChange({ ...runSettings, playtools_port: null });
+                  return;
+                }
+                const num = Number(digits);
+                if (Number.isInteger(num) && num >= 1 && num <= 65535) {
+                  handleRunSettingsChange({ ...runSettings, playtools_port: num });
+                }
+              }}
+              placeholder="自动识别（默认 1717）"
+              title="留空自动读取 PlayCover 窗口标题栏端口；若多开冲突（如 1718）可在此手动指定"
+              className="chaldea-input w-full px-2.5 py-1 text-center font-mono text-xs disabled:opacity-50"
+            />
+          </div>
           {launchStatus.message && launchStatus.status !== 'idle' && (
             <div
               className={`mt-1.5 text-[11px] leading-snug ${
@@ -619,15 +683,16 @@ export default function App() {
                   onNotify={notify}
                 />
               )}
-              {tab === 'roster' && <RosterTab onNotify={notify} />}
+              {tab === 'roster' && <RosterTab key={storageVersion} onNotify={notify} />}
               {tab === 'optimizer' && (
                 <BondOptimizerTab
+                  key={storageVersion}
                   preset={activePreset}
                   onApplyTeamToHome={handleApplyAndGoHome}
                   onNotify={notify}
                 />
               )}
-              {tab === 'tools' && <ToolsTab tasks={tasks} onNotify={notify} />}
+              {tab === 'tools' && <ToolsTab key={storageVersion} tasks={tasks} onNotify={notify} />}
               {tab === 'debug' && (
                 <DebugLogTab
                   run={run}
@@ -641,7 +706,14 @@ export default function App() {
                   onClearEvents={() => setEvents([])}
                 />
               )}
-              {tab === 'guide' && <GuideTab />}
+              {tab === 'guide' && (
+                <GuideTab
+                  storage={storageInfo}
+                  isRunBusy={isRunBusy}
+                  onStorageMigrated={handleStorageMigrated}
+                  onNotify={notify}
+                />
+              )}
             </div>
           )}
         </main>
@@ -661,6 +733,19 @@ export default function App() {
             setRunControlMinimized(true);
             setTab('debug');
           }}
+        />
+      )}
+
+      {/* First-Launch Storage Location Setup Modal */}
+      {storageInfo && firstLaunchModalOpen && (
+        <StorageSetupModal
+          open={firstLaunchModalOpen}
+          mode="first_launch"
+          storage={storageInfo}
+          isRunBusy={isRunBusy}
+          onClose={() => setFirstLaunchModalOpen(false)}
+          onCompleted={handleStorageMigrated}
+          onNotify={notify}
         />
       )}
 

@@ -93,6 +93,7 @@ class RunSettings(BaseModel):
     jitter_px: int = Field(default=0, ge=0, le=20)
     jitter_sec: float = Field(default=0.0, ge=0.0, le=2.0)
     no_speedup_tap: bool = False
+    playtools_port: int | None = Field(default=None, ge=1, le=65535)
 
 
 class PresetConfig(BaseModel):
@@ -131,6 +132,7 @@ class PresetConfig(BaseModel):
     jitter_px: int = Field(default=0, ge=0, le=20)
     jitter_sec: float = Field(default=0.0, ge=0.0, le=2.0)
     no_speedup_tap: bool = False
+    playtools_port: int | None = Field(default=None, ge=1, le=65535)
     updated_at: str = ""
 
     def to_formation_dict(self) -> dict[str, Any]:

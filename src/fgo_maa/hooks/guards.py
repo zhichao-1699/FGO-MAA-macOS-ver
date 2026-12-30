@@ -14,12 +14,37 @@ from fgo_maa.hooks.events import HookEvent, HookEventType
 from fgo_maa.vision.ocr import OcrEngine
 
 BOND_SLOT_CENTERS_X_720P: tuple[int, ...] = (192, 416, 640, 864, 1088)
+BOND_GEM_ROW1_Y_RANGE_720P = (424, 444)
+BOND_GEM_MID_Y_RANGE_720P = (445, 465)
+BOND_GEM_MID_TIP_Y_RANGE_720P = (451, 459)
 BOND_GEM_ROW2_Y_RANGE_720P = (460, 479)
 BOND_GEM_X_OFFSETS_720P = (-64, -32, 0, 32, 64)
+BOND_GEM_HIGH_BIG_X_OFFSET_720P = -58
+BOND_GEM_HIGH_X_OFFSETS_720P = (-25, 0, 25, 48, 73)
 BOND_NEXT_EXP_Y_RANGE_720P = (520, 565)
 BOND_TEXT_Y_RANGE_720P: tuple[int, int] = (480, 545)
 BOND_SLOT_HALF_WIDTH_720P: int = 105
 DROPS_SEARCH_ROI_720P: tuple[int, int, int, int] = (115, 75, 1050, 410)
+
+
+@dataclass(frozen=True)
+class BondSlotReading:
+    """Observed post-battle bond status for one own servant slot (1..5)."""
+
+    slot: int
+    lit_gem_count: int
+    last_gem_full: bool
+    next_exp: int | None = None
+    is_max: bool = False
+
+    def to_dict(self) -> dict[str, int | bool | None]:
+        return {
+            "slot": self.slot,
+            "lit_gem_count": self.lit_gem_count,
+            "last_gem_full": self.last_gem_full,
+            "next_exp": self.next_exp,
+            "is_max": self.is_max,
+        }
 
 
 def _validate_frame(frame: np.ndarray) -> None:
@@ -80,6 +105,7 @@ def detect_bond_9_slots(
     frame_bgr: np.ndarray,
     *,
     ocr_engine: OcrEngine | None = None,
+    ocr_boxes: tuple | None = None,
     min_next_exp: int = 180_000,
 ) -> tuple[int, ...]:
     """Require completed gem 9 and an unfilled gem 10; OCR rejects near-full 8→9."""
@@ -91,7 +117,11 @@ def detect_bond_9_slots(
     y1, y2 = BOND_GEM_ROW2_Y_RANGE_720P
     hsv = cv2.cvtColor(frame_bgr[y1:y2], cv2.COLOR_BGR2HSV)
     lit = (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 110)
-    boxes = ocr_engine.recognize(frame_bgr) if ocr_engine is not None else ()
+    boxes = (
+        ocr_boxes
+        if ocr_boxes is not None
+        else (ocr_engine.recognize(frame_bgr) if ocr_engine is not None else ())
+    )
     slots = []
     for slot, cx in enumerate(BOND_SLOT_CENTERS_X_720P, 1):
         fractions = [
@@ -121,6 +151,107 @@ def detect_bond_9_slots(
     return tuple(slots)
 
 
+def read_bond_screen_slots(
+    frame_bgr: np.ndarray,
+    *,
+    bond_max_template: np.ndarray | None = None,
+    ocr_engine: OcrEngine | None = None,
+    ocr_boxes: tuple | None = None,
+    max_threshold: float = 0.78,
+) -> tuple[BondSlotReading, ...]:
+    """Read gem fill state, NEXT exp, and max-bond status for slots 1..5 on Result_Bond."""
+    _validate_frame(frame_bgr)
+    if frame_bgr.shape[0] < 570 or frame_bgr.shape[1] < 1200:
+        return ()
+
+    max_slots_tpl = set(
+        detect_max_bond_slots(frame_bgr, bond_max_template, threshold=max_threshold)
+    )
+    boxes = (
+        ocr_boxes
+        if ocr_boxes is not None
+        else (ocr_engine.recognize(frame_bgr) if ocr_engine is not None else ())
+    )
+
+    hsv = cv2.cvtColor(frame_bgr[420:485], cv2.COLOR_BGR2HSV)
+    lit = (hsv[:, :, 1] >= 70) & (hsv[:, :, 2] >= 110)
+
+    r1_y0, r1_y1 = BOND_GEM_ROW1_Y_RANGE_720P[0] - 420, BOND_GEM_ROW1_Y_RANGE_720P[1] - 420
+    r2_y0, r2_y1 = BOND_GEM_ROW2_Y_RANGE_720P[0] - 420, BOND_GEM_ROW2_Y_RANGE_720P[1] - 420
+    m_y0, m_y1 = BOND_GEM_MID_Y_RANGE_720P[0] - 420, BOND_GEM_MID_Y_RANGE_720P[1] - 420
+    tip_y0, tip_y1 = BOND_GEM_MID_TIP_Y_RANGE_720P[0] - 420, BOND_GEM_MID_TIP_Y_RANGE_720P[1] - 420
+
+    readings: list[BondSlotReading] = []
+    for slot, cx in enumerate(BOND_SLOT_CENTERS_X_720P, 1):
+        slot_boxes = sorted(
+            (
+                box
+                for box in boxes
+                if abs(box.x + box.w / 2 - cx) <= BOND_SLOT_HALF_WIDTH_720P
+                and 475 <= box.y <= 575
+            ),
+            key=lambda b: (b.y, b.x),
+        )
+        slot_text = " ".join(box.text for box in slot_boxes)
+        is_max = (slot in max_slots_tpl) or ("最大值" in slot_text) or ("MAX" in slot_text.upper())
+        next_match = re.search(r"NEXT\s*[:：]?\s*([0-9][0-9,，]*)", slot_text, re.IGNORECASE)
+        next_exp = (
+            int(next_match.group(1).replace(",", "").replace("，", ""))
+            if (next_match and not is_max)
+            else None
+        )
+
+        # Skip empty slots (neither max-bond nor NEXT text nor any lit gems)
+        r1_full = [
+            float(lit[r1_y0:r1_y1, cx + dx - 9 : cx + dx + 10].mean())
+            for dx in BOND_GEM_X_OFFSETS_720P
+        ]
+        big_x = cx + BOND_GEM_HIGH_BIG_X_OFFSET_720P
+        big10 = float(lit[m_y0:m_y1, big_x - 10 : big_x + 11].mean())
+        is_high_layout = (max(r1_full) < 0.22) and (big10 >= 0.35)
+
+        if is_high_layout:
+            lit_count = 10
+            last_full = True
+            for dx in BOND_GEM_HIGH_X_OFFSETS_720P:
+                full = float(lit[m_y0:m_y1, cx + dx - 8 : cx + dx + 9].mean())
+                tip = float(lit[tip_y0:tip_y1, cx + dx + 5 : cx + dx + 10].mean())
+                if full >= 0.06:
+                    lit_count += 1
+                    last_full = tip >= 0.35
+                else:
+                    break
+        else:
+            lit_count = 0
+            last_full = True
+            for row_y0, row_y1 in ((r1_y0, r1_y1), (r2_y0, r2_y1)):
+                for dx in BOND_GEM_X_OFFSETS_720P:
+                    full = float(lit[row_y0:row_y1, cx + dx - 9 : cx + dx + 10].mean())
+                    right = float(lit[row_y0:row_y1, cx + dx + 1 : cx + dx + 10].mean())
+                    if full >= 0.05:
+                        lit_count += 1
+                        last_full = right >= 0.25
+                    else:
+                        break
+                else:
+                    continue
+                break
+
+        if not is_max and next_exp is None and lit_count == 0:
+            continue
+
+        readings.append(
+            BondSlotReading(
+                slot=slot,
+                lit_gem_count=lit_count,
+                last_gem_full=last_full,
+                next_exp=next_exp,
+                is_max=is_max,
+            )
+        )
+    return tuple(readings)
+
+
 class BondGuardHook:
     def __init__(
         self,
@@ -139,6 +270,7 @@ class BondGuardHook:
         self.stop_requested = False
         self.stop_reason = ""
         self.triggered_slots: tuple[int, ...] = ()
+        self.last_readings: tuple[BondSlotReading, ...] = ()
 
     @classmethod
     def from_outer_dir(
@@ -152,9 +284,26 @@ class BondGuardHook:
         template = cv2.imread(str(path)) if path is not None and path.is_file() else None
         return cls(config, bond_max_template=template, ocr_engine=ocr_engine)
 
-    def inspect_bond_frame(self, frame_bgr: np.ndarray) -> tuple[int, ...]:
+    def inspect_bond_frame(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        read_all_slots: bool = False,
+    ) -> tuple[int, ...]:
         if not self.enabled:
             return ()
+        need_ocr = (
+            self.ocr_engine is not None
+            and (self.config.stop_on_bond_9 or read_all_slots)
+        )
+        ocr_boxes = self.ocr_engine.recognize(frame_bgr) if need_ocr else None
+        if read_all_slots:
+            self.last_readings = read_bond_screen_slots(
+                frame_bgr,
+                bond_max_template=self.bond_max_template,
+                ocr_boxes=ocr_boxes if ocr_boxes is not None else (),
+                max_threshold=self.config.match_threshold,
+            )
         slots = (
             tuple(
                 slot
@@ -174,6 +323,7 @@ class BondGuardHook:
                 for slot in detect_bond_9_slots(
                     frame_bgr,
                     ocr_engine=self.ocr_engine,
+                    ocr_boxes=ocr_boxes,
                     min_next_exp=self.config.bond_9_min_next_exp,
                 )
                 if slot not in self.config.ignore_slots

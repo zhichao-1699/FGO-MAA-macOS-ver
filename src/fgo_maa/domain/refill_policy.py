@@ -16,6 +16,7 @@ class AppleKind(StrEnum):
 class RefillActionKind(StrEnum):
     SELECT_APPLE = "select_apple"
     SCROLL_DOWN = "scroll_down"
+    SCROLL_UP = "scroll_up"
     STOP = "stop"
 
 
@@ -50,6 +51,9 @@ class RefillStateMachine:
         self.policy = policy
         self.apples_used = 0
         self.scrolls_in_dialog = 0
+        self.scroll_offset = 0
+        self.reached_bottom = False
+        self.seen_in_dialog: dict[AppleKind, bool] = {}
 
     def allowed_apple_order(self) -> tuple[AppleKind, ...]:
         allowed = tuple(
@@ -63,6 +67,9 @@ class RefillStateMachine:
 
     def reset_dialog(self) -> None:
         self.scrolls_in_dialog = 0
+        self.scroll_offset = 0
+        self.reached_bottom = False
+        self.seen_in_dialog.clear()
 
     def record_refill_used(self) -> None:
         self.apples_used += 1
@@ -76,13 +83,36 @@ class RefillStateMachine:
         allowed = self.allowed_apple_order()
         if not allowed:
             return RefillDecision(kind=RefillActionKind.STOP, reason="no_allowed_apples")
+
         visible = {option.kind: option for option in obs.visible_options}
+        for kind, opt in visible.items():
+            self.seen_in_dialog[kind] = opt.available
+        if obs.scrolled_to_bottom:
+            self.reached_bottom = True
+
+        # Always re-evaluate from highest priority -> lowest in a full bidirectional cycle:
+        # if a higher-priority apple was depleted on an earlier run and later dropped by a quest,
+        # the next dialog starts fresh and picks it back up; if a lower-list apple (e.g. bronze)
+        # is prioritized ahead of an upper-list apple (e.g. gold) and turns out empty after
+        # scrolling down, we scroll back up to consume the available upper-list apple.
         for kind in allowed:
             if kind in visible:
                 if visible[kind].available:
                     return RefillDecision(kind=RefillActionKind.SELECT_APPLE, apple=visible[kind])
-            elif not obs.scrolled_to_bottom and self.scrolls_in_dialog < self.policy.max_scrolls:
+                continue
+            prev_status = self.seen_in_dialog.get(kind)
+            if prev_status is False:
+                continue
+            if prev_status is True:
+                if self.scroll_offset > 0:
+                    self.scroll_offset -= 1
+                    return RefillDecision(
+                        kind=RefillActionKind.SCROLL_UP, reason=f"return_to_{kind.value}"
+                    )
+                continue
+            if not self.reached_bottom and self.scrolls_in_dialog < self.policy.max_scrolls:
                 self.scrolls_in_dialog += 1
+                self.scroll_offset += 1
                 return RefillDecision(
                     kind=RefillActionKind.SCROLL_DOWN, reason=f"search_{kind.value}"
                 )

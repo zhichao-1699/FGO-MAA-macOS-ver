@@ -15,7 +15,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import type { OwnedServantRecord, RosterResponse } from '../types';
 import { loadPersisted, savePersisted } from '../utils/persist';
@@ -149,12 +149,12 @@ export function RosterTab({ onNotify }: Props) {
   const [bondDetailServant, setBondDetailServant] = useState<OwnedServantRecord | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
-  const [importSource, setImportSource] = useState<'capture' | 'chaldea'>('capture');
   const [importMode, setImportMode] = useState<'merge' | 'overwrite'>('merge');
-  const [importJsonText, setImportJsonText] = useState('');
-  const [captureFile, setCaptureFile] = useState<File | null>(null);
-  const [captureText, setCaptureText] = useState('');
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importText, setImportText] = useState('');
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [importing, setImporting] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [showClearModal, setShowClearModal] = useState(false);
   const [clearConfirmChecked, setClearConfirmChecked] = useState(false);
   const [clearResetBondCes, setClearResetBondCes] = useState(false);
@@ -314,38 +314,18 @@ export function RosterTab({ onNotify }: Props) {
     }
   };
 
-  const handleImportChaldea = async () => {
-    if (!importJsonText.trim()) return;
-    setImporting(true);
-    try {
-      const parsed = JSON.parse(importJsonText);
-      const res = await api.importChaldeaRoster(parsed, importMode);
-      setShowImportModal(false);
-      setImportJsonText('');
-      await loadRoster();
-      const ceMsg =
-        res.bond_ces_imported && res.bond_ces_imported > 0
-          ? `，同步 ${res.bond_ces_imported} 张羁绊礼装`
-          : '';
-      const modeLabel = importMode === 'overwrite' ? '已覆盖导入' : '已合并导入';
-      onNotify(`${modeLabel} ${res.imported} 条从者记录（已拥有 ${res.owned_count} 名${ceMsg}）`);
-    } catch (err) {
-      onNotify(`Chaldea JSON 导入失败：${err instanceof Error ? err.message : String(err)}`, true);
-    } finally {
-      setImporting(false);
-    }
-  };
-
-  const handleImportCapture = async () => {
-    const payload = captureFile ?? captureText.trim();
+  const handleImportAuto = async () => {
+    const payload = importFile ?? importText.trim();
     if (!payload) return;
     setImporting(true);
     try {
-      const res = await api.importCaptureRoster(payload, importMode);
+      const res = await api.importAutoRoster(payload, importMode);
       setShowImportModal(false);
-      setCaptureFile(null);
-      setCaptureText('');
+      setImportFile(null);
+      setImportText('');
+      if (fileInputRef.current) fileInputRef.current.value = '';
       await loadRoster();
+      const fmtLabel = res.detected_format === 'fgo_capture' ? '抓包响应' : 'Chaldea 数据';
       const ceMsg =
         res.bond_ces_imported && res.bond_ces_imported > 0
           ? `，${res.bond_ces_imported} 张羁绊礼装`
@@ -354,10 +334,16 @@ export function RosterTab({ onNotify }: Props) {
         res.bond_points_count && res.bond_points_count > 0
           ? `，含 ${res.bond_points_count} 名精确羁绊点数`
           : '';
-      const modeLabel = importMode === 'overwrite' ? '抓包覆盖导入' : '抓包合并导入';
-      onNotify(`${modeLabel}完成：${res.owned_count} 名已拥有从者${ptsMsg}${ceMsg}`);
+      const skippedMsg =
+        res.skipped_unknown_count && res.skipped_unknown_count > 0
+          ? `；另有 ${res.skipped_unknown_count} 名图鉴未收录的新从者被跳过，请先点击「同步 Atlas CN」后重新导入`
+          : '';
+      const modeLabel = importMode === 'overwrite' ? '覆盖导入' : '合并导入';
+      onNotify(
+        `已自动识别为 ${fmtLabel}并${modeLabel}：${res.owned_count} 名已拥有从者${ptsMsg}${ceMsg}${skippedMsg}`
+      );
     } catch (err) {
-      onNotify(`抓包响应导入失败：${err instanceof Error ? err.message : String(err)}`, true);
+      onNotify(`导入游戏数据失败：${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
       setImporting(false);
     }
@@ -386,21 +372,14 @@ export function RosterTab({ onNotify }: Props) {
     try {
       const res = await api.syncAtlasCatalog();
       await loadRoster();
-      onNotify(`Atlas CN 图鉴同步完成：更新 ${res.synced_count} 名从者头像、Cost 与特性`);
+      const totalMsg =
+        res.total_servants && res.total_servants > 0 ? `（当前图鉴共 ${res.total_servants} 名）` : '';
+      onNotify(`Atlas CN 图鉴同步完成：更新 ${res.synced_count} 名从者数据${totalMsg}`);
     } catch (err) {
       onNotify(`Atlas CN 同步失败（请检查网络连接）：${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
       setSyncingAtlas(false);
     }
-  };
-
-  const handleFileUpload = (file: File | null) => {
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') setImportJsonText(reader.result);
-    };
-    reader.readAsText(file, 'utf-8');
   };
 
   return (
@@ -411,34 +390,22 @@ export function RosterTab({ onNotify }: Props) {
           <div>
             <h2 className="flex items-center gap-2 text-base font-semibold">
               <Database className="h-4 w-4 text-sky-400" />
-              个人从者仓库（SQLite 本地持久化 · 刷本羁绊升级自动回写）
+              个人从者仓库
             </h2>
             <p className="mt-1 text-xs text-[var(--text-secondary)]">
-              已拥有从者高亮展示等级、宝具、羁绊、主/被动技能、芙芙与戴冠状态；无需登录游戏随时查看，并直接为「羁绊配队」提供数据
+              点击卡片中的「绊X」标签可查看当前羁绊值与逐级升级所需；自动刷本结算时将自动识别并回写羁绊进度。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => {
-                setImportSource('capture');
                 setShowImportModal(true);
               }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
             >
-              <FileCode2 className="h-3.5 w-3.5" />
-              导入抓包响应（含精确羁绊）
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setImportSource('chaldea');
-                setShowImportModal(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400"
-            >
               <Upload className="h-3.5 w-3.5" />
-              导入 Chaldea JSON
+              导入游戏数据
             </button>
             <button
               type="button"
@@ -1069,7 +1036,7 @@ export function RosterTab({ onNotify }: Props) {
         />
       )}
 
-      {/* Import Roster Modal (FGO Capture Response OR Chaldea JSON) */}
+      {/* Unified Auto-Detect Import Modal (FGO Capture OR Chaldea JSON) */}
       {showImportModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
@@ -1080,7 +1047,10 @@ export function RosterTab({ onNotify }: Props) {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold">导入个人从者与羁绊数据</h3>
+              <h3 className="flex items-center gap-2 text-sm font-semibold">
+                <FileCode2 className="h-4 w-4 text-emerald-400" />
+                导入游戏数据（自动识别格式）
+              </h3>
               <button
                 type="button"
                 onClick={() => setShowImportModal(false)}
@@ -1090,31 +1060,18 @@ export function RosterTab({ onNotify }: Props) {
               </button>
             </div>
 
-            {/* Source Tabs: FGO Capture vs Chaldea JSON */}
-            <div className="mt-3 grid grid-cols-2 gap-1.5 rounded-xl bg-slate-950/60 p-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setImportSource('capture')}
-                className={`rounded-lg py-1.5 font-semibold transition ${
-                  importSource === 'capture'
-                    ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/50'
-                    : 'text-[var(--text-secondary)] hover:text-white'
-                }`}
-              >
-                抓包响应（推荐 · 含精确羁绊值）
-              </button>
-              <button
-                type="button"
-                onClick={() => setImportSource('chaldea')}
-                className={`rounded-lg py-1.5 font-semibold transition ${
-                  importSource === 'chaldea'
-                    ? 'bg-sky-500/25 text-sky-200 ring-1 ring-sky-400/50'
-                    : 'text-[var(--text-secondary)] hover:text-white'
-                }`}
-              >
-                Chaldea 练度 JSON
-              </button>
-            </div>
+            <ol className="mt-3 space-y-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-3.5 py-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+              <li>
+                <span className="font-semibold text-emerald-300">1. FGO 登录抓包响应</span>（如{' '}
+                <code>stream-response.txt</code>）：含全从者练度、冠位、羁绊礼装与
+                <strong className="text-[var(--text-primary)]">精确羁绊点数</strong>
+                （推荐，兼容 Base64 / URL 编码 / 明文 JSON）；
+              </li>
+              <li>
+                <span className="font-semibold text-sky-300">2. Chaldea 导出数据</span>（
+                <code>.json</code>）：含从者等级、宝具、羁绊等级、主被动技能与芙芙值（程序自动识别）。
+              </li>
+            </ol>
 
             <div className="mt-3 grid grid-cols-2 gap-2">
               <button
@@ -1128,7 +1085,7 @@ export function RosterTab({ onNotify }: Props) {
               >
                 <div className="text-xs font-bold">合并更新（推荐）</div>
                 <div className="mt-0.5 text-[11px] opacity-80">
-                  更新导入文件中包含的从者，保留其他手动修改记录
+                  更新文件中包含的从者，保留其他手动修改记录
                 </div>
               </button>
               <button
@@ -1154,116 +1111,125 @@ export function RosterTab({ onNotify }: Props) {
               </div>
             )}
 
-            {importSource === 'capture' ? (
-              <div className="mt-3 space-y-2.5">
-                <p className="text-xs text-[var(--text-secondary)]">
-                  直接选择 FGO 登录抓包响应文件（如 <code>stream-response.txt</code>，自动兼容 Base64、URL 编码与已解码 JSON），一步导入全部练度、冠位、羁绊礼装与<strong>精确到个位数的羁绊点数</strong>。
-                </p>
-                <div className="rounded-xl border border-dashed border-emerald-400/40 bg-emerald-950/15 p-3">
-                  <input
-                    type="file"
-                    accept=".txt,.json,text/plain,application/json"
-                    onChange={(e) => setCaptureFile(e.target.files?.[0] ?? null)}
-                    className="w-full text-xs text-[var(--text-secondary)]"
-                  />
-                  {captureFile && (
-                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-emerald-200">
-                      <span>
-                        已选文件：<strong>{captureFile.name}</strong>（
-                        {(captureFile.size / 1024 / 1024).toFixed(2)} MB）
-                      </span>
+            <div className="mt-3 space-y-2.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".txt,.json,text/plain,application/json"
+                onChange={(e) => setImportFile(e.target.files?.[0] ?? null)}
+                className="hidden"
+              />
+              <div
+                onClick={() => fileInputRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingFile(true);
+                }}
+                onDragLeave={() => setIsDraggingFile(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDraggingFile(false);
+                  const dropped = e.dataTransfer.files?.[0] ?? null;
+                  if (dropped) setImportFile(dropped);
+                }}
+                className={`flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed p-5 text-center transition ${
+                  isDraggingFile
+                    ? 'border-emerald-300 bg-emerald-500/20'
+                    : importFile
+                      ? 'border-emerald-400/60 bg-emerald-950/25'
+                      : 'border-sky-400/50 bg-sky-950/15 hover:border-sky-300 hover:bg-sky-950/25'
+                }`}
+              >
+                {importFile ? (
+                  <>
+                    <div className="text-xs font-bold text-emerald-200">
+                      已选文件：{importFile.name}（
+                      {importFile.size >= 1024 * 1024
+                        ? `${(importFile.size / 1024 / 1024).toFixed(2)} MB`
+                        : `${Math.max(1, Math.round(importFile.size / 1024))} KB`}
+                      ）
+                    </div>
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setCaptureFile(null)}
-                        className="text-rose-300 hover:underline"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          fileInputRef.current?.click();
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg bg-sky-500/25 px-3 py-1 text-xs font-semibold text-sky-200 ring-1 ring-sky-400/50 hover:bg-sky-500/35"
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        重新选择文件
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setImportFile(null);
+                          if (fileInputRef.current) fileInputRef.current.value = '';
+                        }}
+                        className="rounded-lg bg-rose-500/15 px-3 py-1 text-xs font-semibold text-rose-300 hover:bg-rose-500/25"
                       >
                         移除
                       </button>
                     </div>
-                  )}
-                </div>
-                {!captureFile && (
-                  <textarea
-                    value={captureText}
-                    onChange={(e) => setCaptureText(e.target.value)}
-                    rows={4}
-                    placeholder="大文件（>1MB）建议直接点上方选文件上传，避免卡顿；小片段也可直接粘贴 Base64 或解码 JSON..."
-                    className="chaldea-input w-full font-mono text-xs"
-                  />
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        fileInputRef.current?.click();
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 shadow-md shadow-sky-500/25 hover:bg-sky-400"
+                    >
+                      <Upload className="h-4 w-4" />
+                      点击选择数据文件（.txt / .json）
+                    </button>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      或直接将抓包响应 / Chaldea JSON 文件拖拽到此区域
+                    </div>
+                  </>
                 )}
-                <div className="mt-4 flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowImportModal(false)}
-                    className="panel-subtle rounded-lg px-3.5 py-2 text-xs"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    disabled={importing || (!captureFile && !captureText.trim())}
-                    onClick={handleImportCapture}
-                    className={`rounded-lg px-4 py-2 text-xs font-bold disabled:opacity-40 ${
-                      importMode === 'overwrite'
-                        ? 'bg-amber-400 text-slate-950 hover:bg-amber-300'
-                        : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
-                    }`}
-                  >
-                    {importing
-                      ? '正在解析抓包...'
-                      : importMode === 'overwrite'
-                        ? '确认覆盖导入抓包'
-                        : '确认合并导入抓包'}
-                  </button>
-                </div>
               </div>
-            ) : (
-              <div className="mt-3">
-                <p className="text-xs text-[var(--text-secondary)]">
-                  支持 Chaldea App 导出的账户 JSON（含 <code>servants</code> / <code>users[].servants</code>），自动解析等级、宝具、羁绊等级、主被动技能与芙芙值。
-                </p>
-                <div className="mt-3">
-                  <input
-                    type="file"
-                    accept=".json,application/json"
-                    onChange={(e) => handleFileUpload(e.target.files?.[0] ?? null)}
-                    className="text-xs text-[var(--text-secondary)]"
-                  />
-                </div>
+
+              {!importFile && (
                 <textarea
-                  value={importJsonText}
-                  onChange={(e) => setImportJsonText(e.target.value)}
-                  rows={6}
-                  placeholder='{"servants": {"2300500": {"obtain": true, "lv": 120, "np": 5, "bond": 8, "skills": [10,10,10], "grand": true}}}'
-                  className="chaldea-input mt-3 w-full font-mono text-xs"
+                  value={importText}
+                  onChange={(e) => setImportText(e.target.value)}
+                  rows={4}
+                  placeholder="大文件（>1MB）建议直接点上方按钮选文件上传；也可直接粘贴抓包 Base64 或 Chaldea JSON 文本..."
+                  className="chaldea-input w-full font-mono text-xs"
                 />
-                <div className="mt-4 flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowImportModal(false)}
-                    className="panel-subtle rounded-lg px-3.5 py-2 text-xs"
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="button"
-                    disabled={importing || !importJsonText.trim()}
-                    onClick={handleImportChaldea}
-                    className={`rounded-lg px-4 py-2 text-xs font-bold disabled:opacity-40 ${
-                      importMode === 'overwrite'
-                        ? 'bg-amber-400 text-slate-950 hover:bg-amber-300'
-                        : 'bg-sky-500 text-slate-950 hover:bg-sky-400'
-                    }`}
-                  >
-                    {importing
-                      ? '导入中...'
-                      : importMode === 'overwrite'
-                        ? '确认覆盖导入'
-                        : '确认合并导入'}
-                  </button>
-                </div>
+              )}
+
+              <div className="mt-4 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowImportModal(false)}
+                  className="panel-subtle rounded-lg px-3.5 py-2 text-xs"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={importing || (!importFile && !importText.trim())}
+                  onClick={handleImportAuto}
+                  className={`rounded-lg px-4 py-2 text-xs font-bold disabled:opacity-40 ${
+                    importMode === 'overwrite'
+                      ? 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+                      : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                  }`}
+                >
+                  {importing
+                    ? '正在自动识别并导入...'
+                    : importMode === 'overwrite'
+                      ? '确认覆盖导入'
+                      : '确认合并导入'}
+                </button>
               </div>
-            )}
+            </div>
           </div>
         </div>
       )}

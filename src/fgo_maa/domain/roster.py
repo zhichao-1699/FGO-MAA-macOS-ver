@@ -1009,3 +1009,46 @@ def parse_fgo_capture_response(
                 ces_out.append(OwnedBondCe(ce_id=ce.id, owned=False, mlb=False, count=0))
 
     return servants_out, ces_out
+
+
+def find_unknown_capture_servant_ids(
+    raw: str | bytes | Mapping[str, Any],
+    catalog: GameDataCatalog | None = None,
+) -> list[str]:
+    """Return owned servant IDs (< 9000000) in capture payload that are missing from `catalog`."""
+    if not (catalog and catalog.servants):
+        return []
+    payload = decode_fgo_capture_payload(raw)
+    cache = payload.get("cache")
+    replaced = cache.get("replaced") if isinstance(cache, Mapping) else None
+    updated = cache.get("updated") if isinstance(cache, Mapping) else None
+    if not isinstance(replaced, Mapping) and not isinstance(updated, Mapping):
+        if "userSvtCollection" in payload or "userSvt" in payload:
+            replaced = payload
+            updated = {}
+        else:
+            return []
+    replaced = replaced if isinstance(replaced, Mapping) else {}
+    updated = updated if isinstance(updated, Mapping) else {}
+
+    unknown: list[str] = []
+    seen: set[str] = set()
+    for src in (replaced, updated):
+        rows = src.get("userSvtCollection")
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            if int(row.get("status") or 0) != 2:
+                continue
+            sid = str(row.get("svtId") or "").strip()
+            if not sid or sid in seen or not sid.isdigit():
+                continue
+            # Playable servants have IDs below 9,000,000 (9,3xx,xxx / 9,4xx,xxx are CEs/EXP/Fous).
+            if int(sid) >= 9000000:
+                continue
+            if catalog.get_by_sn(sid) is None:
+                seen.add(sid)
+                unknown.append(sid)
+    return unknown

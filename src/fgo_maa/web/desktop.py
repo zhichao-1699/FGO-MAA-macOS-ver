@@ -26,7 +26,11 @@ from pathlib import Path
 import uvicorn
 
 from fgo_maa.web.app import _ensure_macos_display_init, create_app
-from fgo_maa.web.storage import resolve_default_project_root, resolve_storage_layout
+from fgo_maa.web.storage import (
+    default_storage_config_path,
+    resolve_default_project_root,
+    resolve_storage_layout,
+)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -120,9 +124,15 @@ def main() -> int:
         "yes",
     }
 
-    # Acquire OS-level single-instance lock scoped to this user_data directory.
-    lock_file_path = layout.log_dir / "desktop.lock"
-    port_file_path = layout.log_dir / "desktop.port"
+    # Acquire OS-level single-instance lock in stable App Support dir (survives user_data moves).
+    runtime_dir = (
+        default_storage_config_path().parent
+        if getattr(sys, "frozen", False)
+        else layout.log_dir
+    )
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    lock_file_path = runtime_dir / "desktop.lock"
+    port_file_path = runtime_dir / "desktop.port"
     lock_fp = lock_file_path.open("a+", encoding="utf-8")
     try:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

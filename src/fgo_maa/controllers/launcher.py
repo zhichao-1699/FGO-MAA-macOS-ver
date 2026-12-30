@@ -32,17 +32,27 @@ HOME_SCREEN_KEYWORDS: tuple[str, ...] = (
 )
 
 # Keywords for interactive update / download / confirmation buttons during boot.
+# Note: intentionally excludes "更新" because CN announcement screens have an "更新" tab bar item.
 CONFIRM_BUTTON_KEYWORDS: tuple[str, ...] = (
     "确定",
     "决定",
     "确认",
     "下载",
-    "更新",
     "同意",
+    "重试",
     "关闭",
     "跳过",
     "是",
     "OK",
+)
+
+# Header keywords identifying the full-screen in-game announcement / notice overlay,
+# whose close button is a graphical top-right "×" icon rather than text.
+ANNOUNCEMENT_HEADER_KEYWORDS: tuple[str, ...] = (
+    "游戏公告",
+    "活动公告",
+    "维护公告",
+    "重要公告",
 )
 
 # Keywords indicating a notice / resource-update dialog is active (click confirm over tap).
@@ -69,6 +79,8 @@ LOADING_SCREEN_KEYWORDS: tuple[str, ...] = (
 )
 
 TITLE_TAP_POINT_720P: tuple[int, int] = (640, 560)
+# Calibrated center of the top-right "×" close button on CN 1280x720 announcement overlay.
+ANNOUNCEMENT_CLOSE_POINT_720P: tuple[int, int] = (1244, 34)
 
 
 @dataclass(frozen=True)
@@ -97,15 +109,40 @@ def _box_center(box: OcrBox) -> tuple[int, int]:
 
 
 def classify_boot_screen(boxes: tuple[OcrBox, ...]) -> tuple[str, tuple[int, int] | None, str]:
-    """Classify a boot/title frame from OCR boxes into ('home' | 'confirm' | 'tap', point, cue).
+    """Classify a boot/title frame from OCR boxes into ('home'|'confirm'|'wait'|'tap', pt, cue).
 
     Priority:
-    1. If a dialog context keyword (update/download/notice/retry) is present AND a confirm/close
+    1. If a top-bar announcement header (e.g. '游戏公告') is visible, close it immediately
+       (via an explicit '关闭' text button if present, otherwise the calibrated top-right '×'
+       icon) BEFORE checking dialog tabs or home keywords (which often appear inside notice text).
+    2. If a dialog context keyword (update/download/notice/retry) is present AND a confirm/close
        button box exists in the lower half of the screen, click that button.
-    2. If any home/terminal/quest/support keyword is visible (and no blocking update dialog),
+    3. If any home/terminal/quest/support keyword is visible (and no blocking dialog),
        report 'home'.
-    3. Otherwise tap the safe title screen point to advance past logos/title/login bonus.
+    4. If loading/connecting text is shown, wait instead of spamming taps.
+    5. Otherwise tap the safe title screen point to advance past logos/title/login bonus.
     """
+    # 1. Full-screen in-game announcement overlay (e.g. top-center "游戏公告" + top-right "×" icon)
+    announcement_header: str | None = None
+    for box in boxes:
+        cleaned = box.text.strip()
+        if box.y < 120:
+            for kw in ANNOUNCEMENT_HEADER_KEYWORDS:
+                if kw in cleaned:
+                    announcement_header = kw
+                    break
+            if announcement_header is None and cleaned == "公告" and 400 <= box.x <= 880:
+                announcement_header = "公告"
+        if announcement_header is not None:
+            break
+
+    if announcement_header is not None:
+        for box in boxes:
+            cleaned = box.text.strip()
+            if cleaned == "关闭" or (len(cleaned) <= 4 and "关闭" in cleaned):
+                return "confirm", _box_center(box), "关闭"
+        return "confirm", ANNOUNCEMENT_CLOSE_POINT_720P, announcement_header
+
     full_text = " ".join(box.text for box in boxes)
     has_dialog_cue = any(kw in full_text for kw in DIALOG_CONTEXT_KEYWORDS)
 

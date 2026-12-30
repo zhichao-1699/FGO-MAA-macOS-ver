@@ -285,7 +285,13 @@ def test_runner_config_wiring(tmp_path):
         telemetry_db=tmp_path / "t.db",
         log_dir=tmp_path,
     )
-    assert off.bond_guard is off.watchdog is off.anomaly_guard is None
+    assert off.watchdog is off.anomaly_guard is None
+    assert (
+        off.bond_guard is not None
+        and off.bond_guard.enabled
+        and not off.bond_guard.stop_on_max_bond
+        and not off.bond_guard.stop_on_bond_9
+    )
 
 
 @pytest.mark.parametrize("mode", ["soft", "hard"])

@@ -43,6 +43,9 @@ int main(int argc, const char *argv[]) {
         request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
         request.recognitionLanguages = @[@"zh-Hans", @"en-US"];
         request.usesLanguageCorrection = NO;
+        // Skip sub-2% micro-texture candidates (e.g. dense lattice backgrounds on CN notice pages)
+        // which otherwise trigger 30s+ timeouts in Apple Vision accurate text segmentation.
+        request.minimumTextHeight = 0.02;
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
             initWithURL:url options:@{}];
         NSError *error = nil;

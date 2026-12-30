@@ -97,6 +97,49 @@ def test_refill_scroll_priority_and_limit(kind):
     assert machine.decide(RefillScreenObservation(scrolled_to_bottom=True)).kind == "stop"
 
 
+def test_refill_cyclic_bidirectional_scroll_and_drop_recovery():
+    """Supports scrolling back up when lower-list preferred apple is empty and cycling back
+    when a higher-priority apple is later dropped by a quest or mission."""
+    machine = RefillStateMachine(
+        RefillPolicy(
+            enabled=True,
+            preferred_apples=(AppleKind.BRONZE, AppleKind.GOLD),
+            max_scrolls=1,
+        )
+    )
+    top_gold_only = RefillScreenObservation(visible_options=(option(AppleKind.GOLD, True),))
+    bottom_bronze_empty = RefillScreenObservation(
+        visible_options=(option(AppleKind.BRONZE, False),),
+        scrolled_to_bottom=True,
+    )
+    # 1. Dialog opens at top (Gold visible, Bronze hidden) -> scroll down to check Bronze
+    d1 = machine.decide(top_gold_only)
+    assert d1.kind == RefillActionKind.SCROLL_DOWN
+    # 2. At bottom: Bronze is 0-stock, Gold scrolled off top -> scroll back UP to Gold!
+    d2 = machine.decide(bottom_bronze_empty)
+    assert d2.kind == RefillActionKind.SCROLL_UP and d2.reason == "return_to_gold"
+    # 3. Back at top: select Gold and record consumption
+    d3 = machine.decide(top_gold_only)
+    assert d3.kind == RefillActionKind.SELECT_APPLE and d3.apple.kind == AppleKind.GOLD
+    machine.record_refill_used()
+
+    # 4. Next refill after quest drops a Bronze apple: cycles back to Bronze first!
+    assert machine.decide(top_gold_only).kind == RefillActionKind.SCROLL_DOWN
+    bottom_bronze_dropped = RefillScreenObservation(
+        visible_options=(option(AppleKind.BRONZE, True),),
+        scrolled_to_bottom=True,
+    )
+    d4 = machine.decide(bottom_bronze_dropped)
+    assert d4.kind == RefillActionKind.SELECT_APPLE and d4.apple.kind == AppleKind.BRONZE
+    machine.record_refill_used()
+
+    # 5. Next refill when BOTH Gold and Bronze are 0-stock -> stops cleanly
+    top_gold_empty = RefillScreenObservation(visible_options=(option(AppleKind.GOLD, False),))
+    assert machine.decide(top_gold_empty).kind == RefillActionKind.SCROLL_DOWN
+    d5 = machine.decide(bottom_bronze_empty)
+    assert d5.kind == RefillActionKind.STOP and d5.reason == "no_available_apples"
+
+
 @pytest.mark.parametrize("authorized", [True, False])
 def test_quartz_lock(authorized):
     machine = RefillStateMachine(

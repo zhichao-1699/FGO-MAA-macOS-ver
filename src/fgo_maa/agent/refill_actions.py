@@ -199,16 +199,17 @@ class FgoM45RefillAction(CustomAction):
             )
         self._session.state_machine.reset_dialog()
         ctrl = context.tasker.controller
-        max_steps = self._session.policy.max_scrolls + 3
+        max_steps = self._session.policy.max_scrolls * 2 + 4
+        scroll_downs_done = 0
 
-        for step in range(max_steps):
+        for _step in range(max_steps):
             if self._session.is_stopping(context):
                 return CustomAction.RunResult(success=False)
             if not ctrl.post_screencap().wait().succeeded or ctrl.cached_image is None:
                 return CustomAction.RunResult(success=False)
             if self._session.is_stopping(context):
                 return CustomAction.RunResult(success=False)
-            scrolled_bottom = step >= self._session.policy.max_scrolls
+            scrolled_bottom = scroll_downs_done >= self._session.policy.max_scrolls
             obs = scan_visible_apples(
                 ctrl.cached_image,
                 self._session.templates,
@@ -248,6 +249,21 @@ class FgoM45RefillAction(CustomAction):
                     return CustomAction.RunResult(success=False)
                 sx, sy = RefillCoords720p.SCROLL_SWIPE_START
                 ex, ey = RefillCoords720p.SCROLL_SWIPE_END
+                if not ctrl.post_swipe(
+                    sx, sy, ex, ey, RefillCoords720p.SCROLL_DURATION_MS
+                ).wait().succeeded:
+                    return CustomAction.RunResult(success=False)
+                scroll_downs_done += 1
+                if self._session.action_delay_sec > 0:
+                    if self._session.sleep(self._session.action_delay_sec, context):
+                        return CustomAction.RunResult(success=False)
+                continue
+
+            if decision.kind is RefillActionKind.SCROLL_UP:
+                if self._session.is_stopping(context):
+                    return CustomAction.RunResult(success=False)
+                sx, sy = RefillCoords720p.SCROLL_SWIPE_END
+                ex, ey = RefillCoords720p.SCROLL_SWIPE_START
                 if not ctrl.post_swipe(
                     sx, sy, ex, ey, RefillCoords720p.SCROLL_DURATION_MS
                 ).wait().succeeded:

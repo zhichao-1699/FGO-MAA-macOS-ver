@@ -178,13 +178,12 @@ def build_runner_config(
         storm_pod_mode=rs.storm_pod_mode,
         max_storm_pods=rs.max_storm_pods,
         bond_guard=BondGuardConfig(
+            enabled=True,
             stop_on_max_bond=rs.stop_on_max_bond,
             stop_on_bond_9=rs.stop_on_bond_9,
             bond_9_min_next_exp=rs.bond_9_min_next_exp,
             ignore_slots=rs.ignore_bond_slots,
-        )
-        if rs.stop_on_max_bond or rs.stop_on_bond_9
-        else None,
+        ),
         watchdog=StuckWatchdogConfig(
             stuck_timeout_sec=rs.stuck_timeout_sec,
             stuck_dir=log_dir / "stuck",
@@ -202,6 +201,7 @@ def build_runner_config(
         jitter_px=rs.jitter_px,
         jitter_sec=rs.jitter_sec,
         no_speedup_tap=rs.no_speedup_tap,
+        playtools_port=getattr(rs, "playtools_port", None),
         enable_telemetry=True,
         telemetry_db=telemetry_db,
         extra_hooks=extra_hooks,
@@ -209,7 +209,8 @@ def build_runner_config(
 
 
 def _live_runner(cfg: RunnerConfig) -> FgoRunner:
-    ctrl, _ = connect_live_controller(mode=ControllerMode.HYBRID)
+    addr = f"localhost:{cfg.playtools_port}" if cfg.playtools_port else None
+    ctrl, _ = connect_live_controller(mode=ControllerMode.HYBRID, playtools_address=addr)
     return FgoRunner(cfg, controller=ctrl)
 
 
@@ -261,6 +262,22 @@ class RunCoordinator:
         with self._lock:
             self._catalog = catalog
 
+    def update_storage_paths(
+        self,
+        *,
+        telemetry_db: Path,
+        log_dir: Path,
+        support_templates_dir: Path | None = None,
+        roster_store: RosterStore | None = None,
+    ) -> None:
+        """Hot-rebind personal storage paths after live user_data migration."""
+        with self._lock:
+            self._telemetry_db = telemetry_db
+            self._log_dir = log_dir
+            self._support_templates_dir = support_templates_dir
+            if roster_store is not None:
+                self._roster_store = roster_store
+
     def _emit(self, kind: str, message: str = "", *, level: str = "info", **data: Any) -> None:
         # All publishers hold _lock, preserving sequence order across worker and API threads.
         self._seq += 1
@@ -304,12 +321,42 @@ class RunCoordinator:
         if self._roster_store is None or not self._active_team_slots:
             return
         owned_slots = [slot for slot in self._active_team_slots if not slot.is_support]
+        handled_reading_slots: set[int] = set()
+
+        raw_readings = payload.get("bond_slot_readings")
+        if isinstance(raw_readings, (list, tuple)):
+            for item in raw_readings:
+                if not isinstance(item, dict):
+                    continue
+                slot_idx = item.get("slot")
+                if not isinstance(slot_idx, int) or not 1 <= slot_idx <= len(owned_slots):
+                    continue
+                sn = owned_slots[slot_idx - 1].sn
+                if not sn:
+                    continue
+                synced = self._roster_store.sync_servant_bond_reading(
+                    sn,
+                    lit_gem_count=int(item.get("lit_gem_count") or 0),
+                    last_gem_full=bool(item.get("last_gem_full", True)),
+                    next_exp=(
+                        int(item["next_exp"]) if item.get("next_exp") is not None else None
+                    ),
+                    is_max=bool(item.get("is_max", False)),
+                    catalog=self._catalog,
+                )
+                if synced is not None:
+                    handled_reading_slots.add(slot_idx)
+
         for key in ("bond_up_slots", "bond_9_slots", "max_bond_slots"):
             raw_slots = payload.get(key)
             if not isinstance(raw_slots, (list, tuple)):
                 continue
             for slot_idx in raw_slots:
-                if not isinstance(slot_idx, int) or not 1 <= slot_idx <= len(owned_slots):
+                if (
+                    not isinstance(slot_idx, int)
+                    or not 1 <= slot_idx <= len(owned_slots)
+                    or slot_idx in handled_reading_slots
+                ):
                     continue
                 sn = owned_slots[slot_idx - 1].sn
                 if not sn:
@@ -326,7 +373,9 @@ class RunCoordinator:
                     cur = self._roster_store.get_servant(sn, catalog=self._catalog)
                     if cur and cur.bond_level < 10:
                         self._roster_store.upsert_servant(
-                            cur.model_copy(update={"owned": True, "bond_level": 10})
+                            cur.model_copy(
+                                update={"owned": True, "bond_level": 10, "bond_capped": True}
+                            )
                         )
 
     def _on_event(self, event: HookEvent) -> None:
@@ -339,7 +388,12 @@ class RunCoordinator:
                 self._state.stop_reason = event.payload.get("stop_reason", self._state.stop_reason)
             if any(
                 key in event.payload
-                for key in ("bond_up_slots", "bond_9_slots", "max_bond_slots")
+                for key in (
+                    "bond_slot_readings",
+                    "bond_up_slots",
+                    "bond_9_slots",
+                    "max_bond_slots",
+                )
             ):
                 self._sync_bond_events_to_roster(event.payload)
             kind, level = "hook", "info"

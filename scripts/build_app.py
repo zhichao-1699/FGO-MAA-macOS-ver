@@ -9,12 +9,43 @@ Usage (from `source/`):
 from __future__ import annotations
 
 import argparse
+import os
 import plistlib
 import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
+
+
+def resolve_codesign_identity(
+    requested: str | None = None,
+    *,
+    env_identity: str | None = None,
+) -> tuple[str, str]:
+    """Resolve the macOS codesign identity from CLI arg or env var, defaulting to ad-hoc '-'.
+
+    Returns `(sign_arg, human_note)` where `sign_arg` is passed to `codesign --sign`.
+    """
+    explicit = (
+        requested.strip()
+        if requested is not None
+        else (
+            env_identity.strip()
+            if env_identity is not None
+            else os.environ.get("FGO_MAA_CODESIGN_IDENTITY", "").strip()
+        )
+    )
+    if explicit and explicit != "-":
+        return explicit, f"custom identity ({explicit})"
+    return "-", "ad-hoc ('-')"
+
+
+def _codesign_bundle(app_bundle: Path, identity: str) -> None:
+    subprocess.run(
+        ["codesign", "--force", "--deep", "--sign", identity, str(app_bundle)],
+        check=True,
+    )
 
 
 def _source_root() -> Path:
@@ -121,6 +152,7 @@ def build_app(
     output_app: Path | None = None,
     keep_cache: bool = False,
     make_zip: bool = False,
+    sign_identity: str | None = None,
 ) -> Path:
     src_root = _source_root()
     static_index = src_root / "src" / "fgo_maa" / "web" / "static" / "index.html"
@@ -207,12 +239,10 @@ def build_app(
     if not built_app.is_dir():
         raise RuntimeError(f"PyInstaller finished without creating {built_app}")
 
-    print("[3/4] Patching Info.plist (LSUIElement=True) and ad-hoc signing...")
+    resolved_sign, sign_note = resolve_codesign_identity(sign_identity)
+    print(f"[3/4] Patching Info.plist (LSUIElement=True) and signing [{sign_note}]...")
     _patch_info_plist(built_app)
-    subprocess.run(
-        ["codesign", "--force", "--deep", "--sign", "-", str(built_app)],
-        check=True,
-    )
+    _codesign_bundle(built_app, resolved_sign)
 
     target_app = (output_app or _default_output_app(src_root)).resolve()
     # Safety guard: refuse deleting anything that is not a `.app` bundle or is a protected root.
@@ -238,7 +268,15 @@ def build_app(
 
     if make_zip:
         zip_path = base_cache / "FGO-MAA-macOS-arm64.zip"
-        _make_share_zip(target_app, zip_path)
+        if resolved_sign != "-":
+            # Shareable zip uses ad-hoc signature so other Macs don't reject a local self-signed CA.
+            share_stage = cache_root / "share_stage" / "FGO-MAA.app"
+            share_stage.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(target_app, share_stage, symlinks=True)
+            _codesign_bundle(share_stage, "-")
+            _make_share_zip(share_stage, zip_path)
+        else:
+            _make_share_zip(target_app, zip_path)
         print(f"      Shareable zip: {zip_path}")
 
     if not keep_cache:
@@ -252,8 +290,22 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=None, help="Output .app path")
     parser.add_argument("--keep-cache", action="store_true", help="Keep PyInstaller temp files")
     parser.add_argument("--zip", action="store_true", help="Also build shareable macOS zip")
+    parser.add_argument(
+        "--sign-identity",
+        type=str,
+        default=None,
+        help=(
+            "macOS codesign identity (or set env FGO_MAA_CODESIGN_IDENTITY; "
+            "defaults to ad-hoc '-')"
+        ),
+    )
     args = parser.parse_args()
-    build_app(output_app=args.output, keep_cache=args.keep_cache, make_zip=args.zip)
+    build_app(
+        output_app=args.output,
+        keep_cache=args.keep_cache,
+        make_zip=args.zip,
+        sign_identity=args.sign_identity,
+    )
     return 0
 
 

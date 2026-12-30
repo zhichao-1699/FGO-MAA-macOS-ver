@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from fgo_maa.domain.game_data import GameDataCatalog
 from fgo_maa.domain.roster import (
@@ -321,6 +321,108 @@ class RosterStore:
                         "bond_capped": new_capped,
                         "bond_points": new_points,
                         "owned": record.owned if exists else True,
+                    }
+                )
+            )
+
+    def sync_servant_bond_reading(
+        self,
+        sn: str,
+        *,
+        lit_gem_count: int,
+        last_gem_full: bool,
+        next_exp: int | None = None,
+        is_max: bool = False,
+        catalog: GameDataCatalog | None = None,
+    ) -> OwnedServantRecord | None:
+        """Reconcile a live Result_Bond reading into the roster (overwriting stale levels too)."""
+        with self._lock:
+            exists = self._db.execute("SELECT 1 FROM owned_servants WHERE sn = ?", (sn,)).fetchone()
+            if not exists and not (catalog and catalog.get_by_sn(sn)):
+                return None
+            record = self.get_servant(sn, catalog)
+            if record is None:
+                return None
+
+            growth = record.bond_growth
+
+            def _step_span(lv: int) -> int | None:
+                if not growth or lv < 0 or lv >= len(growth):
+                    return None
+                floor_pts = int(growth[lv - 1]) if lv > 0 else 0
+                return max(1, int(growth[lv]) - floor_pts)
+
+            if is_max:
+                k = max(0, min(15, int(lit_gem_count)))
+                target_lv = k if k >= 10 else max(record.bond_level, 10)
+                target_lv = max(10, min(15, target_lv))
+                new_limit = max(record.bond_limit, target_lv, 10)
+                new_points = (
+                    int(growth[target_lv - 1])
+                    if growth and target_lv - 1 < len(growth)
+                    else record.bond_points
+                )
+                return self.upsert_servant(
+                    record.model_copy(
+                        update={
+                            "owned": True,
+                            "bond_level": target_lv,
+                            "bond_limit": new_limit,
+                            "bond_capped": True,
+                            "bond_points": new_points,
+                        }
+                    )
+                )
+
+            if next_exp is None or next_exp < 0:
+                return None
+
+            k = max(0, min(15, int(lit_gem_count)))
+            if k == 0:
+                cand_levels = [0]
+            elif k >= 15:
+                cand_levels = [14]
+            else:
+                cand_levels = [k - 1, k]
+
+            resolved_lv: int | None = None
+            new_points: int | None = None
+            if growth:
+                valid: list[tuple[int, int]] = []
+                for lv in cand_levels:
+                    span = _step_span(lv)
+                    if span is not None and 0 <= next_exp <= span:
+                        valid.append((lv, span))
+                if len(valid) == 2:
+                    # Both k-1 and k can contain `next_exp`; disambiguate using gem k+1 visibility.
+                    lv_low, _ = valid[0]
+                    lv_high, span_high = valid[1]
+                    fill_if_high = 1.0 - (next_exp / span_high)
+                    resolved_lv = (
+                        lv_high if (last_gem_full and fill_if_high <= 0.12) else lv_low
+                    )
+                elif len(valid) == 1:
+                    resolved_lv = valid[0][0]
+                else:
+                    # Guard against OCR glitch (e.g. extra digit making next_exp > span):
+                    # do not overwrite with contradictory points.
+                    return None
+                new_points = max(0, int(growth[resolved_lv]) - int(next_exp))
+            else:
+                resolved_lv = k if last_gem_full else max(0, k - 1)
+                resolved_lv = min(14, resolved_lv)
+                new_points = record.bond_points
+
+            min_unlocked = min(15, resolved_lv + 1) if resolved_lv >= 10 else 10
+            new_limit = max(record.bond_limit, min_unlocked, 10)
+            return self.upsert_servant(
+                record.model_copy(
+                    update={
+                        "owned": True,
+                        "bond_level": resolved_lv,
+                        "bond_limit": new_limit,
+                        "bond_capped": False,
+                        "bond_points": new_points,
                     }
                 )
             )
@@ -687,6 +789,19 @@ def parse_atlas_command_codes(raw_list: Sequence[Mapping[str, Any]]) -> list[dic
     return items
 
 
+def fetch_atlas_cn_servants(
+    *,
+    url: str = ATLAS_CN_NICE_SERVANT_URL,
+    fetcher: Callable[[str], Any] | None = None,
+    timeout_sec: float = 30.0,
+) -> Any:
+    if fetcher is not None:
+        return fetcher(url)
+    req = Request(url, headers={"User-Agent": "fgo-maa/1.0"})
+    with urlopen(req, timeout=timeout_sec) as response:
+        return json.load(response)
+
+
 def sync_atlas_cn_metadata(
     store: RosterStore,
     *,
@@ -696,11 +811,7 @@ def sync_atlas_cn_metadata(
     timeout_sec: float = 30.0,
     persist_to_personal_db: bool = True,
 ) -> dict[str, Any]:
-    if fetcher is not None:
-        raw = fetcher(url)
-    else:
-        with urlopen(url, timeout=timeout_sec) as response:
-            raw = json.load(response)
+    raw = fetch_atlas_cn_servants(url=url, fetcher=fetcher, timeout_sec=timeout_sec)
     parsed = parse_atlas_nice_servants(raw)
     if persist_to_personal_db:
         count = store.upsert_atlas_metadata(parsed)

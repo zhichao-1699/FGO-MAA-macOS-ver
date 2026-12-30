@@ -19,6 +19,8 @@ import type {
   SessionRecord,
   StatusResponse,
   StorageInfo,
+  StorageMigrateResponse,
+  StoragePickFolderResponse,
   TaskPluginInfo,
   WebEventMessage,
 } from './types';
@@ -58,6 +60,19 @@ export interface ServantSearchParams {
 export const api = {
   getStatus: () => requestJson<StatusResponse>('/api/status'),
   getStorageInfo: () => requestJson<StorageInfo>('/api/system/storage'),
+  pickStorageFolder: () =>
+    requestJson<StoragePickFolderResponse>('/api/system/storage/pick-folder', {
+      method: 'POST',
+    }),
+  migrateStorage: (payload: {
+    mode: 'default' | 'custom';
+    target_dir?: string;
+    strategy?: 'auto' | 'migrate' | 'switch_only';
+  }) =>
+    requestJson<StorageMigrateResponse>('/api/system/storage/migrate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getEvents: (limit = 100) => requestJson<WebEventMessage[]>(`/api/events?limit=${limit}`),
   getRunSettings: () => requestJson<RunSettings>('/api/run-settings'),
   saveRunSettings: (settings: RunSettings) =>
@@ -207,11 +222,46 @@ export const api = {
     grand_count?: number;
     bond_points_count?: number;
     bond_ces_imported?: number;
+    skipped_unknown_count?: number;
+    skipped_unknown_sns?: string[];
     purged_legacy?: number;
     cleared_previous?: number;
     mode?: 'merge' | 'overwrite';
   }> => {
     const res = await fetch(`/api/roster/import-capture?mode=${encodeURIComponent(mode)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      body: payload,
+    });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        detail = body.detail ?? JSON.stringify(body);
+      } catch {
+        // ignore non-json error bodies
+      }
+      throw new Error(detail);
+    }
+    return await res.json();
+  },
+  importAutoRoster: async (
+    payload: File | string,
+    mode: 'merge' | 'overwrite' = 'merge'
+  ): Promise<{
+    detected_format: 'fgo_capture' | 'chaldea';
+    imported: number;
+    owned_count: number;
+    grand_count?: number;
+    bond_points_count?: number;
+    bond_ces_imported?: number;
+    skipped_unknown_count?: number;
+    skipped_unknown_sns?: string[];
+    purged_legacy?: number;
+    cleared_previous?: number;
+    mode?: 'merge' | 'overwrite';
+  }> => {
+    const res = await fetch(`/api/roster/import-auto?mode=${encodeURIComponent(mode)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain; charset=utf-8' },
       body: payload,
@@ -245,9 +295,12 @@ export const api = {
       body: JSON.stringify(items),
     }),
   syncAtlasCatalog: () =>
-    requestJson<{ synced_count: number; source: string }>('/api/catalog/sync-atlas', {
-      method: 'POST',
-    }),
+    requestJson<{ synced_count: number; total_servants?: number; source: string }>(
+      '/api/catalog/sync-atlas',
+      {
+        method: 'POST',
+      }
+    ),
   optimizeBond: (req: BondOptimizerRequest) =>
     requestJson<{ recommendations: BondTeamRecommendation[] }>('/api/optimizer/bond', {
       method: 'POST',
