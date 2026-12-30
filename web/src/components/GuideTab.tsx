@@ -261,7 +261,7 @@ export function GuideTab({
                   <strong className="text-[var(--text-primary)]">覆盖更新新版后需重新授权：</strong>
                   分享版使用临时签名（ad-hoc），替换新版{' '}
                   <code className="text-[var(--text-primary)]">FGO-MAA.app</code>{' '}
-                  后文件哈希改变会使旧权限失效；请先在「录屏与系统录音」中点减号移除旧条目，再重新添加勾选并重启 App。
+                  后打开时大概率会再次弹出截屏权限请求；请先在「录屏与系统录音」中点减号移除旧条目，再重新添加勾选并重启 App。
                 </li>
                 <li>
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -307,7 +307,7 @@ export function GuideTab({
                 本工具仅为测试使用，未包含 Apple 开发者证书，故首次打开可能会被 macOS
                 拦截，属于正常情况。只需执行一次以下任一操作，之后即可永久正常双击启动：
               </p>
-              <ul className="list-disc space-y-2.5 pl-5 text-sm leading-relaxed text-[var(--text-secondary)]">
+              <ul className="list-disc space-y-4 pl-5 text-sm leading-relaxed text-[var(--text-secondary)]">
                 <li>
                   <strong className="text-[var(--text-primary)]">方式一（一键脚本）：</strong>
                   解压分享压缩包（<code className="text-sky-300">FGO-MAA-macOS-arm64.zip</code>
@@ -412,7 +412,7 @@ export function GuideTab({
               </div>
               <p className="mt-1.5 text-sm leading-relaxed text-[var(--text-secondary)]">
                 升级新版直接覆盖替换 <code className="text-[var(--text-primary)]">FGO-MAA.app</code>{' '}
-                即可，个人数据不会丢失；分享给他人时只发{' '}
+                即可，个人数据不会丢失（覆盖更新后记得按步骤 2 重新更新录屏截屏权限）；分享给他人时只发{' '}
                 <code className="text-[var(--text-primary)]">FGO-MAA.app</code>，切勿打包你的{' '}
                 <code className="text-rose-300">user_data/</code>。
               </p>
