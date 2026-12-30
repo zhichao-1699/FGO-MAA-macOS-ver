@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Box,
   CloudDownload,
   Database,
@@ -87,6 +88,17 @@ export function ToolsTab({ tasks, onNotify }: Props) {
 
   return (
     <div className="space-y-5">
+      {/* Untested Warning Banner */}
+      <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/45 bg-rose-950/35 px-4 py-3 text-sm text-rose-200">
+        <AlertTriangle className="mt-0.5 h-4.5 w-4.5 shrink-0 text-rose-400" />
+        <div>
+          <strong className="font-bold text-rose-100">注意：小工具页面尚未经过实机测试，请勿使用。</strong>
+          <span className="ml-1 text-xs text-rose-200/85">
+            以下模块目前仅包含规划骨架与界面预览，暂未接入实机验证流程。
+          </span>
+        </div>
+      </div>
+
       {/* Header */}
       <div className="panel-card rounded-xl p-5">
         <h2 className="flex items-center gap-2 text-base font-semibold">
